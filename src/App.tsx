@@ -75,6 +75,8 @@ import { EvalSparkline } from './components/EvalSparkline.tsx';
 import { GameReviewView } from './components/GameReviewView.tsx';
 import type { WsPacketLog } from './components/MultiplayerView.tsx';
 import { MultiplayerView } from './components/MultiplayerView.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 
 type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
@@ -867,7 +869,8 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
             <button
               onClick={() => {
                 startNewStandardGame(undefined, 'bot');
@@ -1686,6 +1689,9 @@ export default function App() {
           );
         })}
       </nav>
+
+      {/* Offline Connectivity Indicator */}
+      <OfflineIndicator />
 
       {/* Quiet Toast Notification */}
       {toast && (

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Ajedrez Infinito">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#196141" />
+      <stop offset="100%" stop-color="#0f3826" />
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fdfcfa" />
+      <stop offset="100%" stop-color="#e9e4d9" />
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed background for maskable safe zone -->
+  <rect width="512" height="512" fill="url(#bg)" />
+  <rect x="0" y="0" width="256" height="256" fill="#ffffff" fill-opacity="0.04" />
+  <rect x="256" y="256" width="256" height="256" fill="#000000" fill-opacity="0.1" />
+
+  <!-- Knight emblem scaled inside central ~70% safe zone (15% margin on all sides) -->
+  <g transform="translate(256, 256) scale(0.7) translate(-256, -248)">
+    <path
+      d="M158 398h196c11 0 20 9 20 20v16H138v-16c0-11 9-20 20-20z"
+      fill="url(#ivory)"
+    />
+    <path
+      d="M174 374c4-62 32-112 72-146-24 6-46 18-62 36-11 12-28 11-36-2-8-14-12-31-9-46 6-30 29-56 54-75 11-8 23-16 32-27l-5-34c-1-6 6-10 11-6l33 24c10-2 20-2 30-1l18-27c4-5 12-3 13 4l4 37c46 28 74 84 74 150 0 46-12 88-26 118H174z"
+      fill="url(#ivory)"
+    />
+    <circle cx="242" cy="158" r="11" fill="#13452e" />
+    <path
+      d="M324 128c26 24 44 62 44 108 0 36-7 72-16 102"
+      fill="none"
+      stroke="#13452e"
+      stroke-opacity="0.18"
+      stroke-width="10"
+      stroke-linecap="round"
+    />
+    <rect x="166" y="366" width="180" height="14" rx="7" fill="#d9a84e" />
+  </g>
+</svg>
