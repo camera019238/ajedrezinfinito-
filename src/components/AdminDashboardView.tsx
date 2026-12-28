@@ -14,6 +14,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { soundEngine } from '../chess/sounds.ts';
 import type { AdminSecretPerks, SecretHintDepth, SecretHintStyle, VisualSettings } from '../chess/types.ts';
 import { DEFAULT_ADMIN_PERKS } from '../chess/types.ts';
+import { apiUrl, isJsonResponse } from '../utils/serverUrl.ts';
 import type { WsPacketLog } from './MultiplayerView.tsx';
 
 interface AdminDashboardViewProps {
@@ -123,8 +124,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const fetchAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch('/api/admin/status');
-      if (res.ok) setAuthStatus((await res.json()) as AuthStatus);
+      const res = await fetch(apiUrl('/api/admin/status'));
+      if (res.ok && isJsonResponse(res)) {
+        setAuthStatus((await res.json()) as AuthStatus);
+      }
     } catch {
       // ignore transient error
     }
@@ -136,7 +139,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const fetchOverview = useCallback(async (tok: string) => {
     try {
-      const res = await fetch('/api/admin/overview', {
+      const res = await fetch(apiUrl('/api/admin/overview'), {
         headers: { Authorization: `Bearer ${tok}` },
       });
       if (res.status === 401) {
@@ -145,7 +148,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         setOverview(null);
         return;
       }
-      if (res.ok) {
+      if (res.ok && isJsonResponse(res)) {
         const data = (await res.json()) as AdminOverview;
         setOverview(data);
         if (data.secretPerks) onSecretPerksChange(data.secretPerks);
@@ -175,11 +178,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/claim', {
+      const res = await fetch(apiUrl('/api/admin/claim'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: passwordInput }),
       });
+      if (!isJsonResponse(res)) {
+        setAuthError('No hay servidor Node activo en este alojamiento estático.');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setAuthError(data.error || 'No se pudo configurar la contraseña.');
@@ -189,6 +196,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         setConfirmInput('');
         fetchAuthStatus();
       }
+    } catch {
+      setAuthError('Sin conexión con el servidor de administración.');
     } finally {
       setLoading(false);
     }
@@ -199,11 +208,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setAuthError(null);
     setLoading(true);
     try {
-      const res = await fetch('/api/admin/login', {
+      const res = await fetch(apiUrl('/api/admin/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: passwordInput }),
       });
+      if (!isJsonResponse(res)) {
+        setAuthError('No hay servidor Node activo en este alojamiento estático.');
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setAuthError(data.error || 'Contraseña incorrecta.');
@@ -211,6 +224,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         onTokenChange(data.token);
         setPasswordInput('');
       }
+    } catch {
+      setAuthError('Sin conexión con el servidor de administración.');
     } finally {
       setLoading(false);
     }
@@ -218,7 +233,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const handleLogout = async () => {
     if (token) {
-      await fetch('/api/admin/logout', {
+      await fetch(apiUrl('/api/admin/logout'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
@@ -233,7 +248,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     if (!token) return;
     const optimistic: AdminSecretPerks = { ...secretPerks, ...patch };
     onSecretPerksChange(optimistic);
-    const res = await fetch('/api/admin/secret-perks', {
+    const res = await fetch(apiUrl('/api/admin/secret-perks'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -241,7 +256,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       },
       body: JSON.stringify(patch),
     });
-    if (res.ok) {
+    if (res.ok && isJsonResponse(res)) {
       const data = (await res.json()) as { secretPerks: AdminSecretPerks };
       if (data.secretPerks) onSecretPerksChange(data.secretPerks);
       setStatusNote('Preferencias privadas guardadas y cifradas.');
@@ -251,7 +266,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const updateConfig = async (patch: Partial<AdminOverview['config']>) => {
     if (!token) return;
-    const res = await fetch('/api/admin/config', {
+    const res = await fetch(apiUrl('/api/admin/config'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -269,7 +284,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const sendBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !broadcastText.trim()) return;
-    const res = await fetch('/api/admin/broadcast', {
+    const res = await fetch(apiUrl('/api/admin/broadcast'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -287,7 +302,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const closeRoom = async (roomId: string) => {
     if (!token) return;
-    await fetch(`/api/admin/rooms/${encodeURIComponent(roomId)}`, {
+    await fetch(apiUrl(`/api/admin/rooms/${encodeURIComponent(roomId)}`), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -296,7 +311,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const runEncryptionCheck = async () => {
     if (!token) return;
-    const res = await fetch('/api/admin/devtools/encryption-check', {
+    const res = await fetch(apiUrl('/api/admin/devtools/encryption-check'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -304,7 +319,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       },
       body: JSON.stringify({ sample: `Verificación ${new Date().toISOString()}` }),
     });
-    if (res.ok) {
+    if (res.ok && isJsonResponse(res)) {
       setEncCheckResult(await res.json());
       fetchOverview(token);
     }
@@ -312,11 +327,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   const clearEmptyRooms = async () => {
     if (!token) return;
-    const res = await fetch('/api/admin/devtools/clear-empty-rooms', {
+    const res = await fetch(apiUrl('/api/admin/devtools/clear-empty-rooms'), {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (res.ok) {
+    if (res.ok && isJsonResponse(res)) {
       const data = await res.json();
       setStatusNote(`${data.removed} salas vacías eliminadas.`);
       fetchOverview(token);

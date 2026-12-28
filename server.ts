@@ -4,7 +4,6 @@ import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   createStandardState,
@@ -301,9 +300,11 @@ function getAuthState() {
 // ==================== MULTIPLAYER ROOMS (SERVER-AUTHORITATIVE) ====================
 interface RoomPlayer {
   clientId: string;
+  playerToken: string;
   name: string;
   color: Color | 'spectator';
   connected: boolean;
+  lastSeenAt: number;
 }
 
 interface ChatMessage {
@@ -338,7 +339,11 @@ interface MultiplayerRoom {
 }
 
 const rooms = new Map<string, MultiplayerRoom>();
-const clientSockets = new Map<WebSocket, { clientId: string; roomId: string | null; name: string }>();
+const clientSockets = new Map<
+  WebSocket,
+  { clientId: string; playerToken: string; roomId: string | null; name: string; isAlive: boolean }
+>();
+const httpActiveClients = new Map<string, number>(); // playerToken -> lastSeenAt
 
 let serverStats = {
   startedAt: Date.now(),
@@ -346,6 +351,16 @@ let serverStats = {
   totalMovesProcessed: 0,
   peakConcurrentConnections: 0,
 };
+
+function getOnlineCount(): number {
+  const now = Date.now();
+  let httpCount = 0;
+  for (const [tok, ts] of httpActiveClients.entries()) {
+    if (now - ts <= 25_000) httpCount++;
+    else httpActiveClients.delete(tok);
+  }
+  return Math.max(clientSockets.size, httpCount);
+}
 
 function generateRoomCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -359,6 +374,14 @@ function generateRoomCode(): string {
 function sanitizeText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
   return input.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+}
+
+function sanitizePlayerToken(input: unknown): string {
+  if (typeof input === 'string') {
+    const clean = input.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (clean.length >= 16 && clean.length <= 80) return clean;
+  }
+  return crypto.randomUUID();
 }
 
 function updateRoomClock(room: MultiplayerRoom) {
@@ -394,6 +417,16 @@ function updateRoomClock(room: MultiplayerRoom) {
   room.lastTickAt = room.state.status === 'playing' || room.state.status === 'check' ? now : null;
 }
 
+function serializeRoomPlayer(p: RoomPlayer | null) {
+  if (!p) return null;
+  return {
+    clientId: p.clientId,
+    name: p.name,
+    color: p.color,
+    connected: p.connected,
+  };
+}
+
 function serializeRoom(room: MultiplayerRoom) {
   updateRoomClock(room);
   return {
@@ -412,8 +445,8 @@ function serializeRoom(room: MultiplayerRoom) {
     serverNow: Date.now(),
     state: room.state,
     fen: stateToFen(room.state),
-    whitePlayer: room.whitePlayer,
-    blackPlayer: room.blackPlayer,
+    whitePlayer: serializeRoomPlayer(room.whitePlayer),
+    blackPlayer: serializeRoomPlayer(room.blackPlayer),
     spectatorCount: room.spectators.size,
     chat: room.chat.slice(-60),
     drawOfferBy: room.drawOfferBy,
@@ -471,14 +504,28 @@ function broadcastLobbyList() {
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, 30)
     .map(serializeRoomSummary);
-  broadcastAll({ type: 'lobby:update', rooms: list, onlineCount: clientSockets.size });
+  broadcastAll({ type: 'lobby:update', rooms: list, onlineCount: getOnlineCount() });
+}
+
+function getSeatRoleByToken(room: MultiplayerRoom, playerToken: string): Color | 'spectator' | null {
+  if (room.whitePlayer?.playerToken === playerToken) return 'w';
+  if (room.blackPlayer?.playerToken === playerToken) return 'b';
+  if (room.spectators.has(playerToken)) return 'spectator';
+  return null;
+}
+
+function getSeatPlayerName(room: MultiplayerRoom, playerToken: string, fallback = 'Jugador'): string {
+  if (room.whitePlayer?.playerToken === playerToken) return room.whitePlayer.name;
+  if (room.blackPlayer?.playerToken === playerToken) return room.blackPlayer.name;
+  const spec = room.spectators.get(playerToken);
+  return spec?.name || fallback;
 }
 
 // Express App
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '256kb' }));
 
 // Graceful JSON parse error handler
 app.use((err: Error & { status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -490,9 +537,27 @@ app.use((err: Error & { status?: number }, _req: express.Request, res: express.R
 });
 
 // Security headers (no X-Frame-Options to preserve iframe embedding)
-app.use((_req, res, next) => {
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
+);
+
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+  if (origin && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-player-token');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
   next();
 });
 
@@ -505,17 +570,563 @@ app.get('/api/config', (_req, res) => {
     maxBoardDimension: adminStore.config.maxBoardDimension,
     defaultAnimationMs: adminStore.config.defaultAnimationMs,
     announcement: adminStore.config.announcement,
-    onlineCount: clientSockets.size,
+    onlineCount: getOnlineCount(),
     activeRooms: rooms.size,
   });
 });
 
-app.get('/api/rooms', (_req, res) => {
+function readHttpPlayerToken(req: express.Request): string {
+  const headerTok = req.headers['x-player-token'];
+  if (typeof headerTok === 'string' && headerTok.trim()) {
+    return sanitizePlayerToken(headerTok);
+  }
+  if (req.body && typeof req.body.playerToken === 'string' && req.body.playerToken.trim()) {
+    return sanitizePlayerToken(req.body.playerToken);
+  }
+  return crypto.randomUUID();
+}
+
+function createRoomAction(
+  params: Record<string, unknown>,
+  playerToken: string,
+  clientId: string,
+): { error?: string; status?: number; role?: Color; room?: ReturnType<typeof serializeRoom> } {
+  if (adminStore.config.maintenanceMode) {
+    return { error: 'El servidor está en mantenimiento.', status: 503 };
+  }
+  const playerName = sanitizeText(params.playerName, 24) || 'Jugador';
+  const roomName = sanitizeText(params.roomName, 36) || `Partida de ${playerName}`;
+  const isPublic = params.isPublic !== false && adminStore.config.allowPublicRooms;
+  const rows = Math.max(4, Math.min(adminStore.config.maxBoardDimension, Number(params.rows) || 8));
+  const cols = Math.max(4, Math.min(adminStore.config.maxBoardDimension, Number(params.cols) || 8));
+  const timeInitialSec = Math.max(0, Math.min(7200, Number(params.timeInitialSec) || 0));
+  const timeIncrementSec = Math.max(0, Math.min(180, Number(params.timeIncrementSec) || 0));
+  const fenInput = typeof params.fen === 'string' && params.fen.trim().length > 0 ? params.fen.trim() : '';
+  const preferColor: 'w' | 'b' | 'random' =
+    params.preferColor === 'b' ? 'b' : params.preferColor === 'w' ? 'w' : 'random';
+
+  let initialState: GameState;
+  try {
+    initialState = fenInput ? parseFen(fenInput, rows, cols) : createStandardState();
+  } catch {
+    initialState = createStandardState();
+  }
+
+  const id = generateRoomCode();
+  const assignedColor: Color =
+    preferColor === 'random' ? (crypto.randomInt(0, 2) === 0 ? 'w' : 'b') : preferColor;
+
+  const player: RoomPlayer = {
+    clientId,
+    playerToken,
+    name: playerName,
+    color: assignedColor,
+    connected: true,
+    lastSeenAt: Date.now(),
+  };
+
+  const room: MultiplayerRoom = {
+    id,
+    name: roomName,
+    isPublic,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    initialFen: stateToFen(initialState),
+    rows: initialState.rows,
+    cols: initialState.cols,
+    timeInitialSec,
+    timeIncrementSec,
+    whiteTimeMs: timeInitialSec * 1000,
+    blackTimeMs: timeInitialSec * 1000,
+    lastTickAt: null,
+    state: initialState,
+    whitePlayer: assignedColor === 'w' ? player : null,
+    blackPlayer: assignedColor === 'b' ? player : null,
+    spectators: new Map(),
+    chat: [
+      {
+        id: crypto.randomUUID(),
+        sender: 'Sistema',
+        color: 'system',
+        text: `Sala ${id} creada (${initialState.cols}×${initialState.rows}). Comparte el código para invitar a tu oponente.`,
+        timestamp: Date.now(),
+      },
+    ],
+    drawOfferBy: null,
+    totalMoves: 0,
+  };
+
+  rooms.set(id, room);
+  serverStats.totalGamesCreated++;
+  broadcastLobbyList();
+  return { role: assignedColor, room: serializeRoom(room) };
+}
+
+function joinRoomAction(
+  roomIdRaw: unknown,
+  playerNameRaw: unknown,
+  asSpectator: boolean,
+  playerToken: string,
+  clientId: string,
+): { error?: string; status?: number; role?: Color | 'spectator'; room?: ReturnType<typeof serializeRoom> } {
+  const roomId = sanitizeText(roomIdRaw, 16).toUpperCase();
+  const room = rooms.get(roomId);
+  if (!room) {
+    return { error: `No se encontró la sala ${roomId}.`, status: 404 };
+  }
+  const playerName = sanitizeText(playerNameRaw, 24) || 'Invitado';
+  const now = Date.now();
+
+  // Reclaim existing seat if same playerToken
+  const existingRole = getSeatRoleByToken(room, playerToken);
+  let role: Color | 'spectator' = 'spectator';
+  if (existingRole === 'w' && room.whitePlayer) {
+    role = 'w';
+    room.whitePlayer.clientId = clientId;
+    room.whitePlayer.connected = true;
+    room.whitePlayer.lastSeenAt = now;
+    if (playerNameRaw) room.whitePlayer.name = playerName;
+  } else if (existingRole === 'b' && room.blackPlayer) {
+    role = 'b';
+    room.blackPlayer.clientId = clientId;
+    room.blackPlayer.connected = true;
+    room.blackPlayer.lastSeenAt = now;
+    if (playerNameRaw) room.blackPlayer.name = playerName;
+  } else if (!asSpectator && !room.whitePlayer) {
+    role = 'w';
+    room.whitePlayer = { clientId, playerToken, name: playerName, color: 'w', connected: true, lastSeenAt: now };
+    room.spectators.delete(playerToken);
+  } else if (!asSpectator && !room.blackPlayer) {
+    role = 'b';
+    room.blackPlayer = { clientId, playerToken, name: playerName, color: 'b', connected: true, lastSeenAt: now };
+    room.spectators.delete(playerToken);
+  } else {
+    room.spectators.set(playerToken, {
+      clientId,
+      playerToken,
+      name: playerName,
+      color: 'spectator',
+      connected: true,
+      lastSeenAt: now,
+    });
+  }
+
+  room.updatedAt = now;
+  if (!existingRole) {
+    room.chat.push({
+      id: crypto.randomUUID(),
+      sender: 'Sistema',
+      color: 'system',
+      text:
+        role === 'spectator'
+          ? `${playerName} entró como espectador.`
+          : `${playerName} se unió con ${role === 'w' ? 'blancas' : 'negras'}.`,
+      timestamp: now,
+    });
+  }
+
+  const serialized = serializeRoom(room);
+  broadcastToRoom(roomId, { type: 'room:state', room: serialized });
+  broadcastLobbyList();
+  return { role, room: serialized };
+}
+
+function makeMoveAction(
+  roomIdRaw: string,
+  playerToken: string,
+  from: unknown,
+  to: unknown,
+  promotion: unknown,
+): { error?: string; status?: number; move?: unknown; san?: string; room?: ReturnType<typeof serializeRoom> } {
+  const room = rooms.get(roomIdRaw);
+  if (!room) return { error: 'Sala no encontrada.', status: 404 };
+  updateRoomClock(room);
+
+  if (room.state.status !== 'playing' && room.state.status !== 'check') {
+    return { error: 'La partida ya ha terminado.', status: 400 };
+  }
+
+  const isWhite = room.whitePlayer?.playerToken === playerToken;
+  const isBlack = room.blackPlayer?.playerToken === playerToken;
+  if ((room.state.turn === 'w' && !isWhite) || (room.state.turn === 'b' && !isBlack)) {
+    return { error: 'No es tu turno.', status: 403 };
+  }
+
+  const fromCoord = from as { r?: unknown; c?: unknown } | undefined;
+  const toCoord = to as { r?: unknown; c?: unknown } | undefined;
+  if (
+    !fromCoord ||
+    !toCoord ||
+    typeof fromCoord.r !== 'number' ||
+    typeof fromCoord.c !== 'number' ||
+    typeof toCoord.r !== 'number' ||
+    typeof toCoord.c !== 'number'
+  ) {
+    return { error: 'Coordenadas inválidas.', status: 400 };
+  }
+
+  const promoPiece = typeof promotion === 'string' ? (promotion as PieceType) : undefined;
+  const result = makeMove(
+    room.state,
+    { r: fromCoord.r, c: fromCoord.c },
+    { r: toCoord.r, c: toCoord.c },
+    promoPiece,
+  );
+  if (!result) {
+    return { error: 'Movimiento ilegal.', status: 400 };
+  }
+
+  const prevTurn = room.state.turn;
+  if (room.timeInitialSec > 0 && room.timeIncrementSec > 0 && room.state.history.length > 0) {
+    if (prevTurn === 'w') room.whiteTimeMs += room.timeIncrementSec * 1000;
+    else room.blackTimeMs += room.timeIncrementSec * 1000;
+  }
+  room.state = result.state;
+  room.drawOfferBy = null;
+  room.updatedAt = Date.now();
+  room.lastTickAt =
+    room.timeInitialSec > 0 && (room.state.status === 'playing' || room.state.status === 'check')
+      ? Date.now()
+      : null;
+  room.totalMoves++;
+  serverStats.totalMovesProcessed++;
+
+  const serialized = serializeRoom(room);
+  broadcastToRoom(room.id, {
+    type: 'room:move_applied',
+    move: result.move,
+    san: result.san,
+    room: serialized,
+  });
+  broadcastLobbyList();
+  return { move: result.move, san: result.san, room: serialized };
+}
+
+function sendChatAction(
+  roomIdRaw: string,
+  playerToken: string,
+  textRaw: unknown,
+  fallbackName = 'Jugador',
+): { error?: string; status?: number; message?: ChatMessage; room?: ReturnType<typeof serializeRoom> } {
+  if (!adminStore.config.allowChat) return { error: 'El chat está desactivado.', status: 403 };
+  const room = rooms.get(roomIdRaw);
+  if (!room) return { error: 'Sala no encontrada.', status: 404 };
+  const text = sanitizeText(textRaw, 240);
+  if (!text) return { error: 'Mensaje vacío.', status: 400 };
+
+  const color: Color | 'spectator' =
+    room.whitePlayer?.playerToken === playerToken
+      ? 'w'
+      : room.blackPlayer?.playerToken === playerToken
+        ? 'b'
+        : 'spectator';
+
+  const sender = getSeatPlayerName(room, playerToken, fallbackName);
+  const chatMsg: ChatMessage = {
+    id: crypto.randomUUID(),
+    sender,
+    color,
+    text,
+    timestamp: Date.now(),
+  };
+  room.chat.push(chatMsg);
+  if (room.chat.length > 100) room.chat.shift();
+  room.updatedAt = Date.now();
+  broadcastToRoom(room.id, { type: 'room:chat_msg', message: chatMsg });
+  return { message: chatMsg, room: serializeRoom(room) };
+}
+
+function resignAction(
+  roomIdRaw: string,
+  playerToken: string,
+): { error?: string; status?: number; room?: ReturnType<typeof serializeRoom> } {
+  const room = rooms.get(roomIdRaw);
+  if (!room) return { error: 'Sala no encontrada.', status: 404 };
+  const isWhite = room.whitePlayer?.playerToken === playerToken;
+  const isBlack = room.blackPlayer?.playerToken === playerToken;
+  if (!isWhite && !isBlack) return { error: 'Solo los jugadores pueden rendirse.', status: 403 };
+
+  room.state.status = 'resigned';
+  room.state.winner = isWhite ? 'b' : 'w';
+  room.lastTickAt = null;
+  room.updatedAt = Date.now();
+  const sender = getSeatPlayerName(room, playerToken);
+  room.chat.push({
+    id: crypto.randomUUID(),
+    sender: 'Sistema',
+    color: 'system',
+    text: `${sender} se rindió.`,
+    timestamp: Date.now(),
+  });
+  const serialized = serializeRoom(room);
+  broadcastToRoom(room.id, { type: 'room:state', room: serialized });
+  broadcastLobbyList();
+  return { room: serialized };
+}
+
+function offerDrawAction(
+  roomIdRaw: string,
+  playerToken: string,
+): { error?: string; status?: number; room?: ReturnType<typeof serializeRoom> } {
+  const room = rooms.get(roomIdRaw);
+  if (!room) return { error: 'Sala no encontrada.', status: 404 };
+  const color: Color | null =
+    room.whitePlayer?.playerToken === playerToken
+      ? 'w'
+      : room.blackPlayer?.playerToken === playerToken
+        ? 'b'
+        : null;
+  if (!color) return { error: 'Solo los jugadores pueden ofrecer tablas.', status: 403 };
+  room.drawOfferBy = color;
+  room.updatedAt = Date.now();
+  const serialized = serializeRoom(room);
+  broadcastToRoom(room.id, { type: 'room:state', room: serialized });
+  return { room: serialized };
+}
+
+function respondDrawAction(
+  roomIdRaw: string,
+  playerToken: string,
+  accept: boolean,
+): { error?: string; status?: number; room?: ReturnType<typeof serializeRoom> } {
+  const room = rooms.get(roomIdRaw);
+  if (!room || !room.drawOfferBy) return { error: 'No hay oferta de tablas activa.', status: 400 };
+  const color: Color | null =
+    room.whitePlayer?.playerToken === playerToken
+      ? 'w'
+      : room.blackPlayer?.playerToken === playerToken
+        ? 'b'
+        : null;
+  if (!color || color === room.drawOfferBy) return { error: 'No puedes responder a esta oferta.', status: 403 };
+
+  if (accept) {
+    room.state.status = 'draw_agreed';
+    room.state.winner = null;
+    room.lastTickAt = null;
+    room.chat.push({
+      id: crypto.randomUUID(),
+      sender: 'Sistema',
+      color: 'system',
+      text: 'Tablas acordadas por ambos jugadores.',
+      timestamp: Date.now(),
+    });
+  }
+  room.drawOfferBy = null;
+  room.updatedAt = Date.now();
+  const serialized = serializeRoom(room);
+  broadcastToRoom(room.id, { type: 'room:state', room: serialized });
+  broadcastLobbyList();
+  return { room: serialized };
+}
+
+function rematchAction(
+  roomIdRaw: string,
+  playerToken: string,
+): { error?: string; status?: number; room?: ReturnType<typeof serializeRoom> } {
+  const room = rooms.get(roomIdRaw);
+  if (!room) return { error: 'Sala no encontrada.', status: 404 };
+  const isPlayer =
+    room.whitePlayer?.playerToken === playerToken ||
+    room.blackPlayer?.playerToken === playerToken;
+  if (!isPlayer) return { error: 'Solo los jugadores pueden pedir revancha.', status: 403 };
+
+  const oldW = room.whitePlayer;
+  const oldB = room.blackPlayer;
+  room.whitePlayer = oldB ? { ...oldB, color: 'w' } : null;
+  room.blackPlayer = oldW ? { ...oldW, color: 'b' } : null;
+  room.state = parseFen(room.initialFen, room.rows, room.cols);
+  room.whiteTimeMs = room.timeInitialSec * 1000;
+  room.blackTimeMs = room.timeInitialSec * 1000;
+  room.lastTickAt = null;
+  room.drawOfferBy = null;
+  room.updatedAt = Date.now();
+  room.chat.push({
+    id: crypto.randomUUID(),
+    sender: 'Sistema',
+    color: 'system',
+    text: 'Revancha iniciada. ¡Se han intercambiado los colores!',
+    timestamp: Date.now(),
+  });
+  const serialized = serializeRoom(room);
+  broadcastToRoom(room.id, { type: 'room:rematched', room: serialized });
+  broadcastLobbyList();
+  return { room: serialized };
+}
+
+function leaveRoomByToken(roomId: string, playerToken: string, explicitLeave: boolean) {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  const now = Date.now();
+
+  if (!explicitLeave) {
+    // Unexpected WebSocket disconnect: mark disconnected but keep seat/room alive for reconnect or HTTP fallback
+    if (room.whitePlayer?.playerToken === playerToken) {
+      room.whitePlayer.connected = false;
+      room.whitePlayer.lastSeenAt = now;
+    } else if (room.blackPlayer?.playerToken === playerToken) {
+      room.blackPlayer.connected = false;
+      room.blackPlayer.lastSeenAt = now;
+    } else {
+      room.spectators.delete(playerToken);
+    }
+    return;
+  }
+
+  if (room.whitePlayer?.playerToken === playerToken) room.whitePlayer = null;
+  else if (room.blackPlayer?.playerToken === playerToken) room.blackPlayer = null;
+  else room.spectators.delete(playerToken);
+
+  room.updatedAt = now;
+  const empty = !room.whitePlayer && !room.blackPlayer && room.spectators.size === 0;
+  if (empty) {
+    rooms.delete(roomId);
+  } else {
+    broadcastToRoom(roomId, { type: 'room:state', room: serializeRoom(room) });
+  }
+  broadcastLobbyList();
+}
+
+app.get('/api/rooms', (req, res) => {
+  const headerTok = req.headers['x-player-token'];
+  if (typeof headerTok === 'string' && headerTok.trim().length >= 16) {
+    httpActiveClients.set(sanitizePlayerToken(headerTok), Date.now());
+  }
   const list = Array.from(rooms.values())
     .filter((r) => r.isPublic)
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map(serializeRoomSummary);
-  res.json({ rooms: list, onlineCount: clientSockets.size });
+  res.json({ rooms: list, onlineCount: getOnlineCount(), serverNow: Date.now() });
+});
+
+app.post('/api/rooms', (req, res) => {
+  const playerToken = readHttpPlayerToken(req);
+  httpActiveClients.set(playerToken, Date.now());
+  const out = createRoomAction(req.body || {}, playerToken, `http_${playerToken.slice(0, 8)}`);
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.status(201).json({ ok: true, role: out.role, room: out.room, playerToken });
+});
+
+app.get('/api/rooms/:id', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const room = rooms.get(roomId);
+  if (!room) {
+    res.status(404).json({ error: `La sala ${roomId} no existe o expiró.` });
+    return;
+  }
+  const headerTok = req.headers['x-player-token'];
+  const playerToken =
+    typeof headerTok === 'string' && headerTok.trim().length >= 16
+      ? sanitizePlayerToken(headerTok)
+      : '';
+  if (playerToken) {
+    httpActiveClients.set(playerToken, Date.now());
+    if (room.whitePlayer?.playerToken === playerToken) room.whitePlayer.lastSeenAt = Date.now();
+    if (room.blackPlayer?.playerToken === playerToken) room.blackPlayer.lastSeenAt = Date.now();
+    const spec = room.spectators.get(playerToken);
+    if (spec) spec.lastSeenAt = Date.now();
+  }
+  const role = playerToken ? getSeatRoleByToken(room, playerToken) || 'spectator' : 'spectator';
+  res.json({ room: serializeRoom(room), role });
+});
+
+app.post('/api/rooms/:id/join', (req, res) => {
+  const playerToken = readHttpPlayerToken(req);
+  httpActiveClients.set(playerToken, Date.now());
+  const out = joinRoomAction(
+    req.params.id,
+    req.body?.playerName,
+    Boolean(req.body?.spectator),
+    playerToken,
+    `http_${playerToken.slice(0, 8)}`,
+  );
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, role: out.role, room: out.room, playerToken });
+});
+
+app.post('/api/rooms/:id/leave', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  leaveRoomByToken(roomId, playerToken, true);
+  res.json({ ok: true });
+});
+
+app.post('/api/rooms/:id/move', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  httpActiveClients.set(playerToken, Date.now());
+  const out = makeMoveAction(roomId, playerToken, req.body?.from, req.body?.to, req.body?.promotion);
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, move: out.move, san: out.san, room: out.room });
+});
+
+app.post('/api/rooms/:id/chat', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  httpActiveClients.set(playerToken, Date.now());
+  const out = sendChatAction(
+    roomId,
+    playerToken,
+    req.body?.text,
+    sanitizeText(req.body?.playerName, 24) || 'Jugador',
+  );
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, message: out.message, room: out.room });
+});
+
+app.post('/api/rooms/:id/resign', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  const out = resignAction(roomId, playerToken);
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, room: out.room });
+});
+
+app.post('/api/rooms/:id/offer-draw', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  const out = offerDrawAction(roomId, playerToken);
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, room: out.room });
+});
+
+app.post('/api/rooms/:id/respond-draw', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  const out = respondDrawAction(roomId, playerToken, Boolean(req.body?.accept));
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, room: out.room });
+});
+
+app.post('/api/rooms/:id/rematch', (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const playerToken = readHttpPlayerToken(req);
+  const out = rematchAction(roomId, playerToken);
+  if (out.error) {
+    res.status(out.status || 400).json({ error: out.error });
+    return;
+  }
+  res.json({ ok: true, room: out.room });
 });
 
 // ==================== ADMIN AUTH & PROTECTED ROUTES ====================
@@ -1134,15 +1745,27 @@ wss.on('error', (err) => {
 
 wss.on('connection', (ws) => {
   const clientId = crypto.randomUUID();
-  clientSockets.set(ws, { clientId, roomId: null, name: 'Jugador' });
+  const initialClient = {
+    clientId,
+    playerToken: crypto.randomUUID(),
+    roomId: null as string | null,
+    name: 'Jugador',
+    isAlive: true,
+  };
+  clientSockets.set(ws, initialClient);
   if (clientSockets.size > serverStats.peakConcurrentConnections) {
     serverStats.peakConcurrentConnections = clientSockets.size;
   }
 
+  ws.on('pong', () => {
+    const c = clientSockets.get(ws);
+    if (c) c.isAlive = true;
+  });
+
   ws.on('error', () => {
     const client = clientSockets.get(ws);
     if (client) {
-      leaveRoom(ws, client);
+      if (client.roomId) leaveRoomByToken(client.roomId, client.playerToken, false);
       clientSockets.delete(ws);
     }
   });
@@ -1152,7 +1775,7 @@ wss.on('connection', (ws) => {
     JSON.stringify({
       type: 'connected',
       clientId,
-      onlineCount: clientSockets.size,
+      onlineCount: getOnlineCount(),
       config: adminStore.config,
     }),
   );
@@ -1167,332 +1790,154 @@ wss.on('connection', (ws) => {
         return;
       }
 
-    const client = clientSockets.get(ws);
-    if (!client) return;
-    const type = String(msg.type || '');
-
-    if (type === 'lobby:list') {
-      const list = Array.from(rooms.values())
-        .filter((r) => r.isPublic)
-        .sort((a, b) => b.updatedAt - a.updatedAt)
-        .map(serializeRoomSummary);
-      ws.send(JSON.stringify({ type: 'lobby:update', rooms: list, onlineCount: clientSockets.size }));
-      return;
-    }
-
-    if (type === 'room:create') {
-      if (adminStore.config.maintenanceMode) {
-        ws.send(JSON.stringify({ type: 'error', message: 'El servidor está en mantenimiento.' }));
-        return;
+      const client = clientSockets.get(ws);
+      if (!client) return;
+      if (typeof msg.playerToken === 'string' && msg.playerToken.trim().length >= 16) {
+        client.playerToken = sanitizePlayerToken(msg.playerToken);
       }
-      const playerName = sanitizeText(msg.playerName, 24) || 'Jugador';
-      const roomName = sanitizeText(msg.roomName, 36) || `Partida de ${playerName}`;
-      const isPublic = msg.isPublic !== false && adminStore.config.allowPublicRooms;
-      const rows = Math.max(4, Math.min(adminStore.config.maxBoardDimension, Number(msg.rows) || 8));
-      const cols = Math.max(4, Math.min(adminStore.config.maxBoardDimension, Number(msg.cols) || 8));
-      const timeInitialSec = Math.max(0, Math.min(7200, Number(msg.timeInitialSec) || 0));
-      const timeIncrementSec = Math.max(0, Math.min(180, Number(msg.timeIncrementSec) || 0));
-      const fenInput = typeof msg.fen === 'string' && msg.fen.trim().length > 0 ? msg.fen.trim() : '';
-      const preferColor: 'w' | 'b' | 'random' =
-        msg.preferColor === 'b' ? 'b' : msg.preferColor === 'w' ? 'w' : 'random';
+      const type = String(msg.type || '');
 
-      let initialState: GameState;
-      try {
-        initialState = fenInput ? parseFen(fenInput, rows, cols) : createStandardState();
-      } catch {
-        initialState = createStandardState();
-      }
-
-      const id = generateRoomCode();
-      const assignedColor: Color =
-        preferColor === 'random' ? (crypto.randomInt(0, 2) === 0 ? 'w' : 'b') : preferColor;
-
-      const player: RoomPlayer = {
-        clientId: client.clientId,
-        name: playerName,
-        color: assignedColor,
-        connected: true,
-      };
-
-      const room: MultiplayerRoom = {
-        id,
-        name: roomName,
-        isPublic,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        initialFen: stateToFen(initialState),
-        rows: initialState.rows,
-        cols: initialState.cols,
-        timeInitialSec,
-        timeIncrementSec,
-        whiteTimeMs: timeInitialSec * 1000,
-        blackTimeMs: timeInitialSec * 1000,
-        lastTickAt: null,
-        state: initialState,
-        whitePlayer: assignedColor === 'w' ? player : null,
-        blackPlayer: assignedColor === 'b' ? player : null,
-        spectators: new Map(),
-        chat: [
-          {
-            id: crypto.randomUUID(),
-            sender: 'Sistema',
-            color: 'system',
-            text: `Sala ${id} creada (${initialState.cols}×${initialState.rows}). Comparte el código para invitar a tu oponente.`,
-            timestamp: Date.now(),
-          },
-        ],
-        drawOfferBy: null,
-        totalMoves: 0,
-      };
-
-      rooms.set(id, room);
-      serverStats.totalGamesCreated++;
-      client.roomId = id;
-      client.name = playerName;
-
-      ws.send(JSON.stringify({ type: 'room:joined', role: assignedColor, room: serializeRoom(room) }));
-      broadcastLobbyList();
-      return;
-    }
-
-    if (type === 'room:join') {
-      const roomId = sanitizeText(msg.roomId, 16).toUpperCase();
-      const room = rooms.get(roomId);
-      if (!room) {
-        ws.send(JSON.stringify({ type: 'error', message: `No se encontró la sala ${roomId}.` }));
-        return;
-      }
-      const playerName = sanitizeText(msg.playerName, 24) || 'Invitado';
-      const asSpectator = Boolean(msg.spectator);
-
-      // Leave previous room if any
-      if (client.roomId && client.roomId !== roomId) {
-        leaveRoom(ws, client);
-      }
-
-      let role: Color | 'spectator' = 'spectator';
-      if (!asSpectator && !room.whitePlayer) {
-        role = 'w';
-        room.whitePlayer = { clientId: client.clientId, name: playerName, color: 'w', connected: true };
-      } else if (!asSpectator && !room.blackPlayer) {
-        role = 'b';
-        room.blackPlayer = { clientId: client.clientId, name: playerName, color: 'b', connected: true };
-      } else {
-        room.spectators.set(client.clientId, {
-          clientId: client.clientId,
-          name: playerName,
-          color: 'spectator',
-          connected: true,
-        });
-      }
-
-      client.roomId = roomId;
-      client.name = playerName;
-      room.updatedAt = Date.now();
-      room.chat.push({
-        id: crypto.randomUUID(),
-        sender: 'Sistema',
-        color: 'system',
-        text:
-          role === 'spectator'
-            ? `${playerName} entró como espectador.`
-            : `${playerName} se unió con ${role === 'w' ? 'blancas' : 'negras'}.`,
-        timestamp: Date.now(),
-      });
-
-      ws.send(JSON.stringify({ type: 'room:joined', role, room: serializeRoom(room) }));
-      broadcastToRoom(roomId, { type: 'room:state', room: serializeRoom(room) });
-      broadcastLobbyList();
-      return;
-    }
-
-    if (type === 'room:leave') {
-      leaveRoom(ws, client);
-      broadcastLobbyList();
-      return;
-    }
-
-    if (type === 'room:move') {
-      if (!client.roomId) return;
-      const room = rooms.get(client.roomId);
-      if (!room) return;
-      updateRoomClock(room);
-
-      if (room.state.status !== 'playing' && room.state.status !== 'check') {
-        ws.send(JSON.stringify({ type: 'error', message: 'La partida ya ha terminado.' }));
+      if (type === 'lobby:list') {
+        const list = Array.from(rooms.values())
+          .filter((r) => r.isPublic)
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .map(serializeRoomSummary);
+        safeSend(ws, JSON.stringify({ type: 'lobby:update', rooms: list, onlineCount: getOnlineCount() }));
         return;
       }
 
-      const isWhite = room.whitePlayer?.clientId === client.clientId;
-      const isBlack = room.blackPlayer?.clientId === client.clientId;
-      if ((room.state.turn === 'w' && !isWhite) || (room.state.turn === 'b' && !isBlack)) {
-        ws.send(JSON.stringify({ type: 'error', message: 'No es tu turno.' }));
+      if (type === 'room:reattach') {
+        const roomId = sanitizeText(msg.roomId, 16).toUpperCase();
+        const room = rooms.get(roomId);
+        if (!room) {
+          safeSend(ws, JSON.stringify({ type: 'room:closed', reason: `La sala ${roomId} ya no existe.` }));
+          return;
+        }
+        const role = getSeatRoleByToken(room, client.playerToken);
+        if (role) {
+          client.roomId = roomId;
+          if (role === 'w' && room.whitePlayer) {
+            room.whitePlayer.clientId = client.clientId;
+            room.whitePlayer.connected = true;
+            room.whitePlayer.lastSeenAt = Date.now();
+            client.name = room.whitePlayer.name;
+          } else if (role === 'b' && room.blackPlayer) {
+            room.blackPlayer.clientId = client.clientId;
+            room.blackPlayer.connected = true;
+            room.blackPlayer.lastSeenAt = Date.now();
+            client.name = room.blackPlayer.name;
+          } else {
+            const spec = room.spectators.get(client.playerToken);
+            if (spec) {
+              spec.clientId = client.clientId;
+              spec.connected = true;
+              spec.lastSeenAt = Date.now();
+            }
+          }
+          safeSend(ws, JSON.stringify({ type: 'room:joined', role, room: serializeRoom(room) }));
+        } else {
+          const joined = joinRoomAction(
+            roomId,
+            msg.playerName,
+            Boolean(msg.spectator),
+            client.playerToken,
+            client.clientId,
+          );
+          if (joined.error) {
+            safeSend(ws, JSON.stringify({ type: 'error', message: joined.error }));
+            return;
+          }
+          client.roomId = roomId;
+          safeSend(ws, JSON.stringify({ type: 'room:joined', role: joined.role, room: joined.room }));
+        }
         return;
       }
 
-      const from = msg.from as { r: number; c: number } | undefined;
-      const to = msg.to as { r: number; c: number } | undefined;
-      const promotion = typeof msg.promotion === 'string' ? (msg.promotion as PieceType) : undefined;
-      if (!from || !to || typeof from.r !== 'number' || typeof from.c !== 'number' || typeof to.r !== 'number' || typeof to.c !== 'number') {
+      if (type === 'room:create') {
+        if (client.roomId) {
+          leaveRoomByToken(client.roomId, client.playerToken, true);
+          client.roomId = null;
+        }
+        const out = createRoomAction(msg, client.playerToken, client.clientId);
+        if (out.error || !out.room) {
+          safeSend(ws, JSON.stringify({ type: 'error', message: out.error || 'No se pudo crear la sala.' }));
+          return;
+        }
+        client.roomId = out.room.id;
+        client.name = sanitizeText(msg.playerName, 24) || 'Jugador';
+        safeSend(ws, JSON.stringify({ type: 'room:joined', role: out.role, room: out.room }));
         return;
       }
 
-      const result = makeMove(room.state, from, to, promotion);
-      if (!result) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Movimiento ilegal.' }));
+      if (type === 'room:join') {
+        const roomId = sanitizeText(msg.roomId, 16).toUpperCase();
+        if (client.roomId && client.roomId !== roomId) {
+          leaveRoomByToken(client.roomId, client.playerToken, true);
+          client.roomId = null;
+        }
+        const out = joinRoomAction(
+          roomId,
+          msg.playerName,
+          Boolean(msg.spectator),
+          client.playerToken,
+          client.clientId,
+        );
+        if (out.error || !out.room) {
+          safeSend(ws, JSON.stringify({ type: 'error', message: out.error || 'No se pudo entrar en la sala.' }));
+          return;
+        }
+        client.roomId = out.room.id;
+        client.name = sanitizeText(msg.playerName, 24) || 'Invitado';
+        safeSend(ws, JSON.stringify({ type: 'room:joined', role: out.role, room: out.room }));
         return;
       }
 
-      const prevTurn = room.state.turn;
-      if (room.timeInitialSec > 0 && room.timeIncrementSec > 0 && room.state.history.length > 0) {
-        if (prevTurn === 'w') room.whiteTimeMs += room.timeIncrementSec * 1000;
-        else room.blackTimeMs += room.timeIncrementSec * 1000;
+      if (type === 'room:leave') {
+        if (client.roomId) {
+          leaveRoomByToken(client.roomId, client.playerToken, true);
+          client.roomId = null;
+        }
+        return;
       }
-      room.state = result.state;
-      room.drawOfferBy = null;
-      room.updatedAt = Date.now();
-      room.lastTickAt =
-        room.timeInitialSec > 0 && (room.state.status === 'playing' || room.state.status === 'check')
-          ? Date.now()
-          : null;
-      room.totalMoves++;
-      serverStats.totalMovesProcessed++;
 
-      broadcastToRoom(room.id, {
-        type: 'room:move_applied',
-        move: result.move,
-        san: result.san,
-        room: serializeRoom(room),
-      });
-      broadcastLobbyList();
-      return;
-    }
-
-    if (type === 'room:chat') {
-      if (!adminStore.config.allowChat || !client.roomId) return;
-      const room = rooms.get(client.roomId);
-      if (!room) return;
-      const text = sanitizeText(msg.text, 240);
-      if (!text) return;
-
-      const color: Color | 'spectator' =
-        room.whitePlayer?.clientId === client.clientId
-          ? 'w'
-          : room.blackPlayer?.clientId === client.clientId
-            ? 'b'
-            : 'spectator';
-
-      const chatMsg: ChatMessage = {
-        id: crypto.randomUUID(),
-        sender: client.name,
-        color,
-        text,
-        timestamp: Date.now(),
-      };
-      room.chat.push(chatMsg);
-      if (room.chat.length > 100) room.chat.shift();
-      broadcastToRoom(room.id, { type: 'room:chat_msg', message: chatMsg });
-      return;
-    }
-
-    if (type === 'room:resign') {
-      if (!client.roomId) return;
-      const room = rooms.get(client.roomId);
-      if (!room) return;
-      const isWhite = room.whitePlayer?.clientId === client.clientId;
-      const isBlack = room.blackPlayer?.clientId === client.clientId;
-      if (!isWhite && !isBlack) return;
-      room.state.status = 'resigned';
-      room.state.winner = isWhite ? 'b' : 'w';
-      room.lastTickAt = null;
-      room.updatedAt = Date.now();
-      room.chat.push({
-        id: crypto.randomUUID(),
-        sender: 'Sistema',
-        color: 'system',
-        text: `${client.name} se rindió.`,
-        timestamp: Date.now(),
-      });
-      broadcastToRoom(room.id, { type: 'room:state', room: serializeRoom(room) });
-      return;
-    }
-
-    if (type === 'room:offer_draw') {
-      if (!client.roomId) return;
-      const room = rooms.get(client.roomId);
-      if (!room) return;
-      const color: Color | null =
-        room.whitePlayer?.clientId === client.clientId
-          ? 'w'
-          : room.blackPlayer?.clientId === client.clientId
-            ? 'b'
-            : null;
-      if (!color) return;
-      room.drawOfferBy = color;
-      room.updatedAt = Date.now();
-      broadcastToRoom(room.id, { type: 'room:state', room: serializeRoom(room) });
-      return;
-    }
-
-    if (type === 'room:respond_draw') {
-      if (!client.roomId) return;
-      const room = rooms.get(client.roomId);
-      if (!room || !room.drawOfferBy) return;
-      const color: Color | null =
-        room.whitePlayer?.clientId === client.clientId
-          ? 'w'
-          : room.blackPlayer?.clientId === client.clientId
-            ? 'b'
-            : null;
-      if (!color || color === room.drawOfferBy) return;
-      if (msg.accept) {
-        room.state.status = 'draw_agreed';
-        room.state.winner = null;
-        room.lastTickAt = null;
-        room.chat.push({
-          id: crypto.randomUUID(),
-          sender: 'Sistema',
-          color: 'system',
-          text: 'Tablas acordadas por ambos jugadores.',
-          timestamp: Date.now(),
-        });
+      if (type === 'room:move') {
+        if (!client.roomId) return;
+        const out = makeMoveAction(client.roomId, client.playerToken, msg.from, msg.to, msg.promotion);
+        if (out.error) {
+          safeSend(ws, JSON.stringify({ type: 'error', message: out.error }));
+        }
+        return;
       }
-      room.drawOfferBy = null;
-      room.updatedAt = Date.now();
-      broadcastToRoom(room.id, { type: 'room:state', room: serializeRoom(room) });
-      return;
-    }
 
-    if (type === 'room:rematch') {
-      if (!client.roomId) return;
-      const room = rooms.get(client.roomId);
-      if (!room) return;
-      const isPlayer =
-        room.whitePlayer?.clientId === client.clientId ||
-        room.blackPlayer?.clientId === client.clientId;
-      if (!isPlayer) return;
+      if (type === 'room:chat') {
+        if (!client.roomId) return;
+        sendChatAction(client.roomId, client.playerToken, msg.text, client.name);
+        return;
+      }
 
-      // Swap colors and reset board
-      const oldW = room.whitePlayer;
-      const oldB = room.blackPlayer;
-      room.whitePlayer = oldB ? { ...oldB, color: 'w' } : null;
-      room.blackPlayer = oldW ? { ...oldW, color: 'b' } : null;
-      room.state = parseFen(room.initialFen, room.rows, room.cols);
-      room.whiteTimeMs = room.timeInitialSec * 1000;
-      room.blackTimeMs = room.timeInitialSec * 1000;
-      room.lastTickAt = null;
-      room.drawOfferBy = null;
-      room.updatedAt = Date.now();
-      room.chat.push({
-        id: crypto.randomUUID(),
-        sender: 'Sistema',
-        color: 'system',
-        text: 'Revancha iniciada. ¡Se han intercambiado los colores!',
-        timestamp: Date.now(),
-      });
-      broadcastToRoom(room.id, { type: 'room:rematched', room: serializeRoom(room) });
-      return;
-    }
+      if (type === 'room:resign') {
+        if (!client.roomId) return;
+        resignAction(client.roomId, client.playerToken);
+        return;
+      }
+
+      if (type === 'room:offer_draw') {
+        if (!client.roomId) return;
+        offerDrawAction(client.roomId, client.playerToken);
+        return;
+      }
+
+      if (type === 'room:respond_draw') {
+        if (!client.roomId) return;
+        respondDrawAction(client.roomId, client.playerToken, Boolean(msg.accept));
+        return;
+      }
+
+      if (type === 'room:rematch') {
+        if (!client.roomId) return;
+        rematchAction(client.roomId, client.playerToken);
+        return;
+      }
     } catch (err) {
       console.error('Error procesando mensaje WS:', err);
       safeSend(ws, JSON.stringify({ type: 'error', message: 'Error interno al procesar la acción.' }));
@@ -1502,90 +1947,131 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     const client = clientSockets.get(ws);
     if (client) {
-      leaveRoom(ws, client);
+      if (client.roomId) leaveRoomByToken(client.roomId, client.playerToken, false);
       clientSockets.delete(ws);
     }
     broadcastLobbyList();
   });
 });
 
-function leaveRoom(_ws: WebSocket, client: { clientId: string; roomId: string | null; name: string }) {
-  if (!client.roomId) return;
-  const room = rooms.get(client.roomId);
-  const oldRoomId = client.roomId;
-  client.roomId = null;
-  if (!room) return;
-
-  if (room.whitePlayer?.clientId === client.clientId) room.whitePlayer = null;
-  else if (room.blackPlayer?.clientId === client.clientId) room.blackPlayer = null;
-  else room.spectators.delete(client.clientId);
-
-  room.updatedAt = Date.now();
-  const empty = !room.whitePlayer && !room.blackPlayer && room.spectators.size === 0;
-  if (empty) {
-    rooms.delete(oldRoomId);
-  } else {
-    broadcastToRoom(oldRoomId, { type: 'room:state', room: serializeRoom(room) });
+// Keepalive WS ping & abandoned room cleanup (15 min grace)
+const wsMaintenanceTimer = setInterval(() => {
+  for (const [ws, info] of clientSockets.entries()) {
+    if (!info.isAlive) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+      if (info.roomId) leaveRoomByToken(info.roomId, info.playerToken, false);
+      clientSockets.delete(ws);
+      continue;
+    }
+    info.isAlive = false;
+    try {
+      ws.ping();
+    } catch {
+      // ignore
+    }
   }
-}
+  const now = Date.now();
+  const STALE_ROOM_MS = 15 * 60 * 1000;
+  let removed = false;
+  for (const [id, room] of rooms.entries()) {
+    const latestActivity = Math.max(
+      room.updatedAt,
+      room.whitePlayer?.lastSeenAt ?? 0,
+      room.blackPlayer?.lastSeenAt ?? 0,
+    );
+    if (now - latestActivity > STALE_ROOM_MS) {
+      rooms.delete(id);
+      removed = true;
+    }
+  }
+  if (removed) broadcastLobbyList();
+}, 25_000);
+wsMaintenanceTimer.unref();
 
 async function start() {
   const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(process.cwd(), 'dist');
+  let viteAttached = false;
+
   if (!isProd) {
     if (!process.env.DISABLE_HMR) {
       process.env.DISABLE_HMR = 'true';
     }
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/__vite_hmr' },
-      },
-      appType: 'spa',
-    });
-    if (process.env.DISABLE_HMR === 'true') {
-      app.use((req, res, next) => {
-        if (req.path !== '/@vite/client') return next();
-        delete req.headers['if-none-match'];
-        const chunks: Buffer[] = [];
-        const origWrite = res.write.bind(res);
-        const origEnd = res.end.bind(res);
-        res.write = ((chunk: unknown, ...rest: unknown[]) => {
-          if (chunk) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8'));
-          }
-          return true;
-        }) as typeof res.write;
-        res.end = ((chunk?: unknown, ...rest: unknown[]) => {
-          if (chunk && typeof chunk !== 'function') {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8'));
-          }
-          const raw = Buffer.concat(chunks).toString('utf8');
-          const patched = raw
-            .replace(
-              'transport.connect(createHMRHandler(handleMessage));',
-              '/* HMR disabled in preview */',
-            )
-            .replace(
-              'else throw new SendBeforeConnectError("send was called before connect");',
-              'else return;',
-            );
-          const buf = Buffer.from(patched, 'utf8');
-          res.removeHeader('Content-Length');
-          res.removeHeader('ETag');
-          res.setHeader('Content-Length', String(buf.length));
-          res.write = origWrite;
-          res.end = origEnd;
-          return origEnd(buf);
-        }) as typeof res.end;
-        return next();
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/__vite_hmr' },
+        },
+        appType: 'spa',
       });
+      if (process.env.DISABLE_HMR === 'true') {
+        app.use((req, res, next) => {
+          if (req.path !== '/@vite/client') return next();
+          delete req.headers['if-none-match'];
+          const chunks: Buffer[] = [];
+          const origWrite = res.write.bind(res);
+          const origEnd = res.end.bind(res);
+          res.write = ((chunk: unknown, ...rest: unknown[]) => {
+            if (chunk) {
+              chunks.push(
+                Buffer.isBuffer(chunk)
+                  ? chunk
+                  : Buffer.from(String(chunk), typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8'),
+              );
+            }
+            return true;
+          }) as typeof res.write;
+          res.end = ((chunk?: unknown, ...rest: unknown[]) => {
+            if (chunk && typeof chunk !== 'function') {
+              chunks.push(
+                Buffer.isBuffer(chunk)
+                  ? chunk
+                  : Buffer.from(String(chunk), typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8'),
+              );
+            }
+            const raw = Buffer.concat(chunks).toString('utf8');
+            const patched = raw
+              .replace(
+                'transport.connect(createHMRHandler(handleMessage));',
+                '/* HMR disabled in preview */',
+              )
+              .replace(
+                'else throw new SendBeforeConnectError("send was called before connect");',
+                'else return;',
+              );
+            const buf = Buffer.from(patched, 'utf8');
+            res.removeHeader('Content-Length');
+            res.removeHeader('ETag');
+            res.setHeader('Content-Length', String(buf.length));
+            res.write = origWrite;
+            res.end = origEnd;
+            return origEnd(buf);
+          }) as typeof res.end;
+          return next();
+        });
+      }
+      app.use(vite.middlewares);
+      viteAttached = true;
+    } catch (err) {
+      if (fs.existsSync(path.join(distDir, 'index.html'))) {
+        console.warn('Vite dev middleware no disponible; sirviendo compilación dist/:', (err as Error)?.message);
+      } else {
+        throw err;
+      }
     }
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
+  }
+
+  if (isProd || !viteAttached) {
     app.use(express.static(distDir));
     app.get('*', (req, res, next) => {
-      if (req.path.startsWith('/api/')) return next();
+      if (req.path.startsWith('/api/') || req.path === '/ws') return next();
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

@@ -4,6 +4,7 @@ import {
   Handshake,
   LogOut,
   Microscope,
+  RefreshCw,
   RotateCcw,
   Send,
   Users,
@@ -18,6 +19,7 @@ import { BOARD_PRESETS, generateChess960Fen } from '../chess/presets.ts';
 import { soundEngine } from '../chess/sounds.ts';
 import type { AdminSecretPerks, Color, Coord, GameState, PieceType, VisualSettings } from '../chess/types.ts';
 import { TIME_CONTROLS } from '../chess/types.ts';
+import { apiUrl, isJsonResponse, wsUrl } from '../utils/serverUrl.ts';
 import { ChessBoard } from './ChessBoard.tsx';
 import type { WsPacketLog } from './MultiplayerView.tsx';
 
@@ -96,9 +98,17 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
 }) => {
   const { localUser, saveLocalAccountGame, recordLocalAccountOutcome } = useLocalAuth();
   const wsRef = useRef<WebSocket | null>(null);
+  const playerTokenRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `p_${Date.now()}_${Math.random().toString(36).slice(2, 14)}`,
+  );
   const mpSecretEngineRef = useRef<AnalysisEngine>(new AnalysisEngine());
   const [mpSecretHint, setMpSecretHint] = useState<{ from: Coord; to: Coord; evalText: string } | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [httpReachable, setHttpReachable] = useState(false);
+  const [staticHostDetected, setStaticHostDetected] = useState(false);
+  const [busyAction, setBusyAction] = useState(false);
   const [onlineCount, setOnlineCount] = useState(1);
   const [lobbyRooms, setLobbyRooms] = useState<RoomSummary[]>([]);
   const [playerName, setPlayerName] = useState('Jugador');
@@ -122,12 +132,18 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
   const syncedAtRef = useRef<number>(Date.now());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const archivedWsRoomsRef = useRef<Set<string>>(new Set());
+  const lastSoundPlyRef = useRef<number>(-1);
+  const lastStatusRef = useRef<string | null>(null);
+  const nameInitializedRef = useRef(false);
+
+  const connected = wsConnected || httpReachable;
 
   useEffect(() => {
-    if (localUser?.displayName && playerName === 'Jugador') {
+    if (!nameInitializedRef.current && localUser?.displayName) {
+      nameInitializedRef.current = true;
       setPlayerName(localUser.displayName.slice(0, 24));
     }
-  }, [localUser?.displayName, playerName]);
+  }, [localUser?.displayName]);
 
   useEffect(() => {
     if (pendingCustomSetup) {
@@ -139,14 +155,120 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
     }
   }, [pendingCustomSetup, onConsumeCustomSetup]);
 
-  const sendWs = (payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      setErrorMsg('Sin conexión con el servidor en tiempo real.');
+  const applyRoomUpdate = (
+    room: ActiveRoomPayload,
+    eventType: 'joined' | 'state' | 'move' | 'rematched',
+    nextRole?: Color | 'spectator',
+  ) => {
+    if (!room?.state?.board) return;
+    if (nextRole) setMyRole(nextRole);
+    setActiveRoom(room);
+    roomRef.current = room;
+    syncedAtRef.current = Date.now();
+    setErrorMsg(null);
+
+    const history = Array.isArray(room.state.history) ? room.state.history : [];
+    const ply = history.length;
+
+    if (eventType === 'joined' || (eventType === 'rematched' && room.whitePlayer && room.blackPlayer)) {
+      lastSoundPlyRef.current = ply;
+      lastStatusRef.current = room.state.status;
+      if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
       return;
     }
+
+    if (ply > lastSoundPlyRef.current && lastSoundPlyRef.current >= 0) {
+      const last = history[ply - 1];
+      if (settings.soundEnabled && last) {
+        if (
+          room.state.status === 'checkmate' ||
+          room.state.status === 'stalemate' ||
+          room.state.status.startsWith('draw')
+        ) {
+          soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+        } else if (room.state.status === 'check') {
+          soundEngine.play('check', settings.soundPack, settings.soundVolume);
+        } else if (last.move.isCastling) {
+          soundEngine.play('castle', settings.soundPack, settings.soundVolume);
+        } else if (last.move.captured) {
+          soundEngine.play('capture', settings.soundPack, settings.soundVolume);
+        } else {
+          soundEngine.play('move', settings.soundPack, settings.soundVolume);
+        }
+      }
+    } else if (
+      lastStatusRef.current &&
+      lastStatusRef.current !== room.state.status &&
+      room.state.status !== 'playing' &&
+      room.state.status !== 'check'
+    ) {
+      if (settings.soundEnabled) soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+    }
+
+    lastSoundPlyRef.current = ply;
+    lastStatusRef.current = room.state.status;
+  };
+
+  const fetchJsonSafe = async (path: string, init?: RequestInit) => {
+    const res = await fetch(apiUrl(path), {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-player-token': playerTokenRef.current,
+        ...(init?.headers || {}),
+      },
+    });
+    const isJson = isJsonResponse(res);
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    if (isJson && text) {
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+    }
+    if (!isJson && (res.ok || res.status === 404 || res.status === 405)) {
+      setStaticHostDetected(true);
+      setHttpReachable(false);
+      throw new Error('Alojamiento estático sin servidor propio activo.');
+    }
+    if (!res.ok) {
+      throw new Error(String(data?.error || `Error del servidor (HTTP ${res.status}).`));
+    }
+    setStaticHostDetected(false);
+    setHttpReachable(true);
+    return data;
+  };
+
+  const refreshLobbyHttp = async () => {
     try {
-      const raw = JSON.stringify(payload);
+      const data = await fetchJsonSafe('/api/rooms');
+      if (!Array.isArray(data.rooms)) {
+        setStaticHostDetected(true);
+        setHttpReachable(false);
+        return false;
+      }
+      setLobbyRooms(data.rooms as RoomSummary[]);
+      if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
+      setErrorMsg((prev) =>
+        prev && prev.startsWith('Sin conexión con el servidor') ? null : prev,
+      );
+      return true;
+    } catch {
+      setHttpReachable(false);
+      return false;
+    }
+  };
+
+  const sendWs = (payload: Record<string, unknown>): boolean => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      const fullPayload = { ...payload, playerToken: playerTokenRef.current };
+      const raw = JSON.stringify(fullPayload);
       ws.send(raw);
       onWsPacket?.({
         id: `${Date.now()}-${Math.random()}`,
@@ -155,44 +277,55 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
         preview: raw.slice(0, 120),
         timestamp: Date.now(),
       });
+      return true;
     } catch {
-      setErrorMsg('No se pudo enviar el mensaje. Reconectando…');
+      return false;
     }
   };
 
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let retryDelayMs = 1500;
+    let retryDelayMs = 2000;
+
+    void refreshLobbyHttp();
 
     const connect = () => {
       if (closed) return;
       let ws: WebSocket;
       try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const url = `${proto}//${window.location.host}/ws`;
-        ws = new WebSocket(url);
+        ws = new WebSocket(wsUrl('/ws'));
         wsRef.current = ws;
       } catch {
-        setConnected(false);
+        setWsConnected(false);
         reconnectTimer = setTimeout(connect, retryDelayMs);
-        retryDelayMs = Math.min(10000, retryDelayMs * 1.6);
+        retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.5));
         return;
       }
 
       ws.onopen = () => {
-        retryDelayMs = 1500;
-        setConnected(true);
+        retryDelayMs = 2000;
+        setWsConnected(true);
         setErrorMsg(null);
         try {
-          ws.send(JSON.stringify({ type: 'lobby:list' }));
+          ws.send(JSON.stringify({ type: 'lobby:list', playerToken: playerTokenRef.current }));
+          if (roomRef.current?.id) {
+            ws.send(
+              JSON.stringify({
+                type: 'room:reattach',
+                roomId: roomRef.current.id,
+                playerToken: playerTokenRef.current,
+                playerName: playerName.trim() || 'Jugador',
+              }),
+            );
+          }
         } catch {
           // ignore
         }
       };
 
       ws.onerror = () => {
-        setConnected(false);
+        setWsConnected(false);
       };
 
       ws.onmessage = (ev) => {
@@ -218,48 +351,25 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
             setLobbyRooms(Array.isArray(data.rooms) ? (data.rooms as RoomSummary[]) : []);
             if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
           } else if (type === 'room:joined') {
-            const room = data.room as ActiveRoomPayload;
-            if (!room?.state?.board) return;
-            setMyRole(data.role as Color | 'spectator');
-            setActiveRoom(room);
-            roomRef.current = room;
-            syncedAtRef.current = Date.now();
-            setErrorMsg(null);
-            if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
-          } else if (type === 'room:state' || type === 'room:rematched') {
-            const room = data.room as ActiveRoomPayload;
-            if (!room?.state?.board) return;
-            setActiveRoom(room);
-            roomRef.current = room;
-            syncedAtRef.current = Date.now();
-            if (type === 'room:rematched' && room.whitePlayer && room.blackPlayer) {
-              if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
-            }
+            applyRoomUpdate(
+              data.room as ActiveRoomPayload,
+              'joined',
+              data.role as Color | 'spectator',
+            );
+          } else if (type === 'room:state') {
+            applyRoomUpdate(data.room as ActiveRoomPayload, 'state');
+          } else if (type === 'room:rematched') {
+            applyRoomUpdate(data.room as ActiveRoomPayload, 'rematched');
           } else if (type === 'room:move_applied') {
-            const room = data.room as ActiveRoomPayload;
-            if (!room?.state?.board) return;
-            setActiveRoom(room);
-            roomRef.current = room;
-            syncedAtRef.current = Date.now();
-            const history = Array.isArray(room.state.history) ? room.state.history : [];
-            const last = history[history.length - 1];
-            if (settings.soundEnabled && last) {
-              if (room.state.status === 'checkmate' || room.state.status === 'stalemate' || room.state.status.startsWith('draw')) {
-                soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
-              } else if (room.state.status === 'check') {
-                soundEngine.play('check', settings.soundPack, settings.soundVolume);
-              } else if (last.move.isCastling) {
-                soundEngine.play('castle', settings.soundPack, settings.soundVolume);
-              } else if (last.move.captured) {
-                soundEngine.play('capture', settings.soundPack, settings.soundVolume);
-              } else {
-                soundEngine.play('move', settings.soundPack, settings.soundVolume);
-              }
-            }
+            applyRoomUpdate(data.room as ActiveRoomPayload, 'move');
           } else if (type === 'room:chat_msg') {
             const msg = data.message as RoomChatMsg;
             if (!msg) return;
-            setActiveRoom((prev) => (prev ? { ...prev, chat: [...prev.chat, msg] } : null));
+            setActiveRoom((prev) => {
+              if (!prev) return null;
+              if (prev.chat.some((c) => c.id === msg.id)) return prev;
+              return { ...prev, chat: [...prev.chat, msg] };
+            });
             if (settings.soundEnabled && msg.color !== 'system') {
               soundEngine.play('notify', settings.soundPack, settings.soundVolume * 0.5);
             }
@@ -276,10 +386,11 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
       };
 
       ws.onclose = () => {
-        setConnected(false);
+        setWsConnected(false);
         if (!closed) {
+          void refreshLobbyHttp();
           reconnectTimer = setTimeout(connect, retryDelayMs);
-          retryDelayMs = Math.min(10000, retryDelayMs * 1.6);
+          retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.5));
         }
       };
     };
@@ -296,6 +407,49 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Automatic HTTP polling fallback when WebSocket is unavailable or blocked
+  useEffect(() => {
+    if (wsConnected) return;
+    let cancelled = false;
+    const intervalMs = activeRoom ? 1000 : 3000;
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (activeRoom?.id) {
+        try {
+          const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(activeRoom.id)}`);
+          if (cancelled) return;
+          if (data.room) {
+            applyRoomUpdate(
+              data.room as ActiveRoomPayload,
+              'state',
+              (data.role as Color | 'spectator') || undefined,
+            );
+          }
+        } catch (err) {
+          if (cancelled) return;
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('no existe') || msg.includes('expiró')) {
+            setActiveRoom(null);
+            roomRef.current = null;
+            setErrorMsg(msg);
+          } else {
+            setHttpReachable(false);
+          }
+        }
+      } else {
+        await refreshLobbyHttp();
+      }
+    };
+
+    const timer = setInterval(() => void tick(), intervalMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wsConnected, activeRoom?.id]);
 
   // Archive finished WS game into independent user account if signed in
   useEffect(() => {
@@ -373,7 +527,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
     return { w, b };
   }, [activeRoom, clockTick]);
 
-  const handleCreateRoom = () => {
+  const handleCreateRoom = async () => {
     const tc = TIME_CONTROLS.find((t) => t.id === selectedTimeId) ?? TIME_CONTROLS[5];
     let fen = '';
     let rows = 8;
@@ -392,8 +546,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
       cols = p.cols;
     }
 
-    sendWs({
-      type: 'room:create',
+    const payload = {
       playerName: playerName.trim() || 'Jugador',
       roomName: roomName.trim() || `Sala ${selectedPresetId === 'custom_editor' ? `${cols}×${rows}` : ''}`.trim(),
       isPublic,
@@ -403,30 +556,121 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
       timeInitialSec: tc.initialSeconds,
       timeIncrementSec: tc.incrementSeconds,
       preferColor,
-    });
+    };
+
+    if (sendWs({ type: 'room:create', ...payload })) return;
+
+    setBusyAction(true);
+    setErrorMsg(null);
+    try {
+      const data = await fetchJsonSafe('/api/rooms', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (data.room) {
+        applyRoomUpdate(data.room as ActiveRoomPayload, 'joined', data.role as Color);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Sin conexión con el servidor.');
+    } finally {
+      setBusyAction(false);
+    }
   };
 
-  const handleJoinRoom = (code: string, spectator = false) => {
+  const handleJoinRoom = async (code: string, spectator = false) => {
     const clean = code.trim().toUpperCase();
     if (!clean) return;
-    sendWs({
-      type: 'room:join',
+    const payload = {
       roomId: clean,
       playerName: playerName.trim() || 'Invitado',
       spectator,
-    });
+    };
+    if (sendWs({ type: 'room:join', ...payload })) return;
+
+    setBusyAction(true);
+    setErrorMsg(null);
+    try {
+      const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(clean)}/join`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (data.room) {
+        applyRoomUpdate(
+          data.room as ActiveRoomPayload,
+          'joined',
+          data.role as Color | 'spectator',
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo entrar en la sala.');
+    } finally {
+      setBusyAction(false);
+    }
   };
 
-  const handleMove = (from: Coord, to: Coord, promotion?: PieceType) => {
-    sendWs({ type: 'room:move', from, to, promotion });
+  const handleLeaveRoom = async () => {
+    const currentId = activeRoom?.id;
+    const sent = sendWs({ type: 'room:leave' });
+    setActiveRoom(null);
+    roomRef.current = null;
+    if (!sent && currentId) {
+      fetchJsonSafe(`/api/rooms/${encodeURIComponent(currentId)}/leave`, { method: 'POST' }).catch(() => {});
+    }
   };
 
-  const handleSendChat = (e: React.FormEvent) => {
+  const handleMove = async (from: Coord, to: Coord, promotion?: PieceType) => {
+    if (sendWs({ type: 'room:move', from, to, promotion })) return;
+    if (!activeRoom?.id) return;
+    try {
+      const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(activeRoom.id)}/move`, {
+        method: 'POST',
+        body: JSON.stringify({ from, to, promotion }),
+      });
+      if (data.room) applyRoomUpdate(data.room as ActiveRoomPayload, 'move');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar la jugada.');
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
     e.preventDefault();
     const t = chatText.trim();
     if (!t) return;
-    sendWs({ type: 'room:chat', text: t });
     setChatText('');
+    if (sendWs({ type: 'room:chat', text: t })) return;
+    if (!activeRoom?.id) return;
+    try {
+      const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(activeRoom.id)}/chat`, {
+        method: 'POST',
+        body: JSON.stringify({ text: t, playerName: playerName.trim() || 'Jugador' }),
+      });
+      if (data.room) applyRoomUpdate(data.room as ActiveRoomPayload, 'state');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar el mensaje.');
+    }
+  };
+
+  const handleRoomAction = async (
+    wsType: 'room:resign' | 'room:offer_draw' | 'room:respond_draw' | 'room:rematch',
+    httpPath: 'resign' | 'offer-draw' | 'respond-draw' | 'rematch',
+    extra?: Record<string, unknown>,
+  ) => {
+    if (sendWs({ type: wsType, ...(extra || {}) })) return;
+    if (!activeRoom?.id) return;
+    try {
+      const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(activeRoom.id)}/${httpPath}`, {
+        method: 'POST',
+        body: JSON.stringify(extra || {}),
+      });
+      if (data.room) {
+        applyRoomUpdate(
+          data.room as ActiveRoomPayload,
+          wsType === 'room:rematch' ? 'rematched' : 'state',
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo completar la acción.');
+    }
   };
 
   useEffect(() => {
@@ -553,11 +797,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
               </p>
             </div>
             <button
-              onClick={() => {
-                sendWs({ type: 'room:leave' });
-                setActiveRoom(null);
-                roomRef.current = null;
-              }}
+              onClick={() => void handleLeaveRoom()}
               className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
             >
               <LogOut className="w-3.5 h-3.5" /> Salir
@@ -589,9 +829,9 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
               state={activeRoom.state}
               settings={{ ...settings, showEvalBar: false, showBestMoveArrow: false }}
               flipped={flipped}
-              interactive={myRole !== 'spectator' && !isGameOver}
+              interactive={myRole !== 'spectator' && !isGameOver && activeRoom.state.turn === myRole}
               allowedColor={myRole === 'spectator' ? 'none' : myRole}
-              onMove={handleMove}
+              onMove={(from, to, promo) => void handleMove(from, to, promo)}
               secretHint={
                 adminToken && secretPerks?.secretGuideEnabled && mpSecretHint
                   ? {
@@ -639,8 +879,12 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
         </div>
 
         <div className="lg:col-span-5 bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-4 space-y-4">
-          <div className="text-sm font-semibold pb-2 border-b border-black/8 dark:border-white/8">
-            {statusLabel}
+          <div className="flex items-center justify-between gap-2 text-sm font-semibold pb-2 border-b border-black/8 dark:border-white/8">
+            <span>{statusLabel}</span>
+            <span className="text-[11px] font-normal text-neutral-500 flex items-center gap-1">
+              <Wifi className={`w-3.5 h-3.5 ${wsConnected ? 'text-emerald-600' : 'text-amber-500'}`} />
+              {wsConnected ? 'WS' : httpReachable ? 'HTTP' : 'Offline'}
+            </span>
           </div>
 
           {errorMsg && (
@@ -654,13 +898,13 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
               <span>Tu oponente ofrece tablas</span>
               <div className="flex gap-1.5">
                 <button
-                  onClick={() => sendWs({ type: 'room:respond_draw', accept: true })}
+                  onClick={() => void handleRoomAction('room:respond_draw', 'respond-draw', { accept: true })}
                   className="px-2.5 py-1 rounded bg-emerald-700 text-white font-medium"
                 >
                   Aceptar
                 </button>
                 <button
-                  onClick={() => sendWs({ type: 'room:respond_draw', accept: false })}
+                  onClick={() => void handleRoomAction('room:respond_draw', 'respond-draw', { accept: false })}
                   className="px-2.5 py-1 rounded border border-black/15 dark:border-white/15"
                 >
                   Rechazar
@@ -673,13 +917,13 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
             {!isGameOver && myRole !== 'spectator' && (
               <>
                 <button
-                  onClick={() => sendWs({ type: 'room:offer_draw' })}
+                  onClick={() => void handleRoomAction('room:offer_draw', 'offer-draw')}
                   className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
                 >
                   <Handshake className="w-3.5 h-3.5" /> Tablas
                 </button>
                 <button
-                  onClick={() => sendWs({ type: 'room:resign' })}
+                  onClick={() => void handleRoomAction('room:resign', 'resign')}
                   className="min-h-[38px] px-3 py-1.5 rounded-lg border border-red-500/30 text-red-700 dark:text-red-300 text-xs font-medium flex items-center gap-1.5 hover:bg-red-500/10"
                 >
                   <Flag className="w-3.5 h-3.5" /> Rendirse
@@ -688,7 +932,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
             )}
             {isGameOver && myRole !== 'spectator' && (
               <button
-                onClick={() => sendWs({ type: 'room:rematch' })}
+                onClick={() => void handleRoomAction('room:rematch', 'rematch')}
                 className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium flex items-center gap-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" /> Revancha
@@ -768,17 +1012,45 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
           {headerRightExtra}
           <div className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400">
             {connected ? (
-              <Wifi className="w-4 h-4 text-emerald-600" />
+              <Wifi className={`w-4 h-4 ${wsConnected ? 'text-emerald-600' : 'text-amber-500'}`} />
             ) : (
               <WifiOff className="w-4 h-4 text-red-500" />
             )}
-            <span>{connected ? 'Conectado' : 'Reconectando…'}</span>
+            <span>
+              {wsConnected
+                ? 'Conectado (WebSocket)'
+                : httpReachable
+                  ? 'Conectado (HTTP en vivo)'
+                  : staticHostDetected
+                    ? 'Sin servidor Node activo'
+                    : 'Reconectando…'}
+            </span>
             <span aria-hidden="true">·</span>
             <Users className="w-3.5 h-3.5" />
             <span className="tabular-nums">{onlineCount} en línea</span>
+            {!connected && (
+              <button
+                type="button"
+                onClick={() => void refreshLobbyHttp()}
+                className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded border border-black/15 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/5 text-[11px] font-medium"
+              >
+                <RefreshCw className="w-3 h-3" /> Reintentar
+              </button>
+            )}
           </div>
         </div>
       </div>
+
+      {staticHostDetected && !connected && (
+        <div className="text-xs text-amber-900 dark:text-amber-200 bg-amber-500/12 border border-amber-500/30 px-4 py-3 rounded-xl space-y-1">
+          <p className="font-semibold">
+            Este dominio ({typeof window !== 'undefined' ? window.location.hostname : 'estático'}) no ejecuta el servidor propio Node.js/WebSocket.
+          </p>
+          <p className="opacity-90 leading-relaxed">
+            Alojamientos estáticos como Cloudflare Pages solo sirven la parte visual (HTML/JS). Para jugar en <strong>Servidor propio</strong>, abre la app desde el enlace publicado con servidor Node o conecta un backend en <code>VITE_SERVER_URL</code>.
+          </p>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 border border-red-500/20 px-3.5 py-2.5 rounded-lg">
@@ -885,11 +1157,11 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
           </div>
 
           <button
-            onClick={handleCreateRoom}
-            disabled={!connected}
+            onClick={() => void handleCreateRoom()}
+            disabled={!connected || busyAction}
             className="w-full min-h-[44px] py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium transition-colors"
           >
-            Crear y entrar en la sala
+            {busyAction ? 'Creando sala…' : 'Crear y entrar en la sala'}
           </button>
         </div>
 
@@ -905,8 +1177,8 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
               className="flex-1 min-w-0 px-3 py-2 text-sm font-mono uppercase rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
             />
             <button
-              onClick={() => handleJoinRoom(joinCode)}
-              disabled={!connected || !joinCode.trim()}
+              onClick={() => void handleJoinRoom(joinCode)}
+              disabled={!connected || busyAction || !joinCode.trim()}
               className="min-h-[42px] px-4 rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 text-xs font-medium disabled:opacity-40 whitespace-nowrap"
             >
               Unirse
@@ -917,7 +1189,9 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-semibold">Salas públicas abiertas</h4>
               <button
-                onClick={() => sendWs({ type: 'lobby:list' })}
+                onClick={() => {
+                  if (!sendWs({ type: 'lobby:list' })) void refreshLobbyHttp();
+                }}
                 className="text-xs text-emerald-700 dark:text-emerald-400 hover:underline"
               >
                 Actualizar

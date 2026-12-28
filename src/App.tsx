@@ -81,6 +81,7 @@ import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 import { LocalAuthProvider, useLocalAuth } from './auth/LocalAuthContext.tsx';
 import { FirebaseAccountButton } from './components/FirebaseAccountButton.tsx';
 import { FirebaseProvider, useFirebase } from './firebase/FirebaseContext.tsx';
+import { apiUrl, isJsonResponse } from './utils/serverUrl.ts';
 
 type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
@@ -323,8 +324,8 @@ function AppContent() {
 
   // Fetch initial public server config
   useEffect(() => {
-    fetch('/api/config')
-      .then((r) => (r.ok ? r.json() : null))
+    fetch(apiUrl('/api/config'))
+      .then((r) => (r.ok && isJsonResponse(r) ? r.json() : null))
       .then((cfg) => {
         if (!cfg) return;
         if (typeof cfg.maxBoardDimension === 'number') setMaxBoardDimension(cfg.maxBoardDimension);

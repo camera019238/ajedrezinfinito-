@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useState } from 'react';
 import type { VisualSettings } from '../chess/types.ts';
 import type { CloudSavedGame, UserStats } from '../firebase/FirebaseContext.tsx';
 import { sanitizeUserStats, sanitizeVisualSettings } from '../firebase/FirebaseContext.tsx';
+import { apiUrl, isJsonResponse } from '../utils/serverUrl.ts';
 
 export interface LocalAccountUser {
   id: string;
@@ -74,17 +75,26 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setLocalLoading(true);
     setLocalError(null);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch(apiUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
+      const isJson = isJsonResponse(res);
       const text = await res.text();
       let data: Record<string, unknown> = {};
-      try {
-        data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-      } catch {
-        data = {};
+      if (isJson && text) {
+        try {
+          data = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          data = {};
+        }
+      }
+      if (!isJson && (res.ok || res.status === 404 || res.status === 405)) {
+        setLocalError(
+          'Este dominio está en alojamiento estático sin servidor propio activo. Las partidas y ajustes se guardan igualmente en este dispositivo.',
+        );
+        return false;
       }
       if (!res.ok) {
         setLocalError(
@@ -92,7 +102,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             data?.error ||
               (res.status >= 500
                 ? 'El servidor de sesiones está reiniciando. Inténtalo en unos segundos.'
-                : 'No se pudo iniciar sesión.'),
+                : `No se pudo iniciar sesión (HTTP ${res.status}).`),
           ),
         );
         return false;
@@ -100,8 +110,9 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setLocalToken(String(data.token));
       setLocalUser(normalizeServerUser(data.user as Record<string, unknown>));
       return true;
-    } catch {
-      setLocalError('Sin conexión con el servidor de sesiones.');
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+      setLocalError(`Sin conexión con el servidor de sesiones${detail}.`);
       return false;
     } finally {
       setLocalLoading(false);
@@ -113,17 +124,26 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setLocalLoading(true);
       setLocalError(null);
       try {
-        const res = await fetch('/api/auth/register', {
+        const res = await fetch(apiUrl('/api/auth/register'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username, password, displayName }),
         });
+        const isJson = isJsonResponse(res);
         const text = await res.text();
         let data: Record<string, unknown> = {};
-        try {
-          data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-        } catch {
-          data = {};
+        if (isJson && text) {
+          try {
+            data = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            data = {};
+          }
+        }
+        if (!isJson && (res.ok || res.status === 404 || res.status === 405)) {
+          setLocalError(
+            'Este dominio está en alojamiento estático sin servidor propio activo. Tus partidas locales se guardan en el navegador.',
+          );
+          return false;
         }
         if (!res.ok) {
           setLocalError(
@@ -131,7 +151,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               data?.error ||
                 (res.status >= 500
                   ? 'El servidor de sesiones está reiniciando. Inténtalo en unos segundos.'
-                  : 'No se pudo crear la cuenta.'),
+                  : `No se pudo crear la cuenta (HTTP ${res.status}).`),
             ),
           );
           return false;
@@ -139,8 +159,9 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setLocalToken(String(data.token));
         setLocalUser(normalizeServerUser(data.user as Record<string, unknown>));
         return true;
-      } catch {
-        setLocalError('Sin conexión con el servidor de sesiones.');
+      } catch (err) {
+        const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+        setLocalError(`Sin conexión con el servidor de sesiones${detail}.`);
         return false;
       } finally {
         setLocalLoading(false);
@@ -155,7 +176,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setLocalUser(null);
     if (!tok) return;
     try {
-      await fetch('/api/auth/logout', {
+      await fetch(apiUrl('/api/auth/logout'), {
         method: 'POST',
         headers: { Authorization: `Bearer ${tok}` },
       });
@@ -168,7 +189,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (settings: VisualSettings) => {
       if (!localToken) return;
       try {
-        const res = await fetch('/api/auth/settings', {
+        const res = await fetch(apiUrl('/api/auth/settings'), {
           method: 'PUT',
           headers: {
             'Content-Type': 'application/json',
@@ -176,7 +197,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           },
           body: JSON.stringify({ settings: sanitizeVisualSettings(settings) }),
         });
-        if (res.ok) {
+        if (res.ok && isJsonResponse(res)) {
           const data = await res.json();
           setLocalUser((prev) =>
             prev
@@ -198,7 +219,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (game: Omit<CloudSavedGame, 'ownerId' | 'syncedToCloud'>) => {
       if (!localToken) return;
       try {
-        const res = await fetch('/api/auth/games', {
+        const res = await fetch(apiUrl('/api/auth/games'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -206,7 +227,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           },
           body: JSON.stringify(game),
         });
-        if (res.ok) {
+        if (res.ok && isJsonResponse(res)) {
           const data = await res.json();
           if (Array.isArray(data.games)) {
             setLocalUser((prev) =>
@@ -249,7 +270,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (gameId: string) => {
       if (!localToken) return;
       try {
-        const res = await fetch(`/api/auth/games/${encodeURIComponent(gameId)}`, {
+        const res = await fetch(apiUrl(`/api/auth/games/${encodeURIComponent(gameId)}`), {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${localToken}` },
         });
@@ -269,7 +290,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (outcome: 'win' | 'loss' | 'draw', isMultiplayer: boolean) => {
       if (!localToken) return;
       try {
-        const res = await fetch('/api/auth/stats', {
+        const res = await fetch(apiUrl('/api/auth/stats'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -277,7 +298,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           },
           body: JSON.stringify({ outcome, isMultiplayer }),
         });
-        if (res.ok) {
+        if (res.ok && isJsonResponse(res)) {
           const data = await res.json();
           if (data?.stats) {
             setLocalUser((prev) =>
