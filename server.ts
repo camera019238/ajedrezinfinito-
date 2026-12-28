@@ -272,7 +272,12 @@ function checkRateLimit(ip: string, max = 8, windowMs = 60_000): boolean {
 }
 
 function getEnvAdminPassword(): string {
-  const raw = (process.env.ADMIN_PASSWORD || '').trim();
+  const raw = (
+    process.env.ADMIN_PASSWORD ||
+    process.env.CHESS_ADMIN_PASSWORD ||
+    process.env.ADMIN_SECRET ||
+    ''
+  ).trim();
   if (
     raw.length >= 2 &&
     ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")))
