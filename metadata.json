@@ -1,0 +1,6 @@
+{
+  "name": "Ajedrez Infinito",
+  "description": "Aplicación de ajedrez profesional para móvil y Chromebook con análisis infinito, tableros de dimensiones y posiciones personalizables, multijugador en tiempo real, temas, sonidos y panel de administración cifrado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

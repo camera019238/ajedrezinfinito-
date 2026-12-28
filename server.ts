@@ -1,0 +1,1042 @@
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import express from 'express';
+import fs from 'fs';
+import http from 'http';
+import path from 'path';
+import { createServer as createViteServer } from 'vite';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  createStandardState,
+  makeMove,
+  parseFen,
+  stateToFen,
+} from './src/chess/engine.ts';
+import type { Color, GameState, PieceType } from './src/chess/types.ts';
+
+dotenv.config();
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_PATH = path.resolve(DATA_DIR, 'admin-store.enc');
+
+// Derive AES-256-GCM key from ENCRYPTION_KEY env var (or ephemeral CSPRNG fallback in memory)
+const EPHEMERAL_ENCRYPTION_SECRET = crypto.randomBytes(32).toString('hex');
+function getEncryptionKey(): Buffer {
+  const secret = (process.env.ENCRYPTION_KEY || '').trim() || EPHEMERAL_ENCRYPTION_SECRET;
+  return crypto.scryptSync(secret, 'ajedrez-infinito-kdf-salt-v1', 32);
+}
+
+interface EncryptedEnvelope {
+  iv: string;
+  tag: string;
+  data: string;
+  alg: 'aes-256-gcm';
+}
+
+function encryptJson(payload: unknown): EncryptedEnvelope {
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = JSON.stringify(payload);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    iv: iv.toString('hex'),
+    tag: tag.toString('hex'),
+    data: encrypted.toString('hex'),
+    alg: 'aes-256-gcm',
+  };
+}
+
+function decryptJson<T>(env: EncryptedEnvelope): T | null {
+  try {
+    const key = getEncryptionKey();
+    const iv = Buffer.from(env.iv, 'hex');
+    const tag = Buffer.from(env.tag, 'hex');
+    const data = Buffer.from(env.data, 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    return JSON.parse(decrypted) as T;
+  } catch {
+    return null;
+  }
+}
+
+interface PasswordHashRecord {
+  salt: string;
+  hash: string;
+}
+
+function hashPassword(password: string): PasswordHashRecord {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyPasswordHash(password: string, rec: PasswordHashRecord): boolean {
+  try {
+    const derived = crypto.scryptSync(password, rec.salt, 64);
+    const expected = Buffer.from(rec.hash, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeEqualsString(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+interface AdminPersistedStore {
+  claimedPassword?: PasswordHashRecord;
+  claimedAt?: string;
+  config: {
+    maintenanceMode: boolean;
+    allowPublicRooms: boolean;
+    allowChat: boolean;
+    maxBoardDimension: number;
+    defaultAnimationMs: number;
+    announcement: string;
+  };
+}
+
+const DEFAULT_ADMIN_CONFIG: AdminPersistedStore['config'] = {
+  maintenanceMode: false,
+  allowPublicRooms: true,
+  allowChat: true,
+  maxBoardDimension: 12,
+  defaultAnimationMs: 180,
+  announcement: '',
+};
+
+let adminStore: AdminPersistedStore = { config: { ...DEFAULT_ADMIN_CONFIG } };
+
+function loadAdminStore() {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return;
+    const raw = fs.readFileSync(STORE_PATH, 'utf8');
+    const env = JSON.parse(raw) as EncryptedEnvelope;
+    const parsed = decryptJson<AdminPersistedStore>(env);
+    if (parsed && parsed.config) {
+      adminStore = {
+        ...parsed,
+        config: { ...DEFAULT_ADMIN_CONFIG, ...parsed.config },
+      };
+    }
+  } catch {
+    // If key rotated or file unreadable, keep clean defaults in memory
+    adminStore = { config: { ...DEFAULT_ADMIN_CONFIG } };
+  }
+}
+
+function saveAdminStore() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const envelope = encryptJson(adminStore);
+    fs.writeFileSync(STORE_PATH, JSON.stringify(envelope, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.error('Error guardando almacén cifrado:', err);
+  }
+}
+
+loadAdminStore();
+
+// Audit Log (bounded in memory)
+interface AuditEntry {
+  id: string;
+  timestamp: number;
+  action: string;
+  detail: string;
+  ip: string;
+}
+const auditLogs: AuditEntry[] = [];
+function logAudit(action: string, detail: string, ip = 'server') {
+  auditLogs.unshift({
+    id: crypto.randomUUID(),
+    timestamp: Date.now(),
+    action,
+    detail,
+    ip,
+  });
+  if (auditLogs.length > 200) auditLogs.length = 200;
+}
+
+// Session store (Bearer tokens stored hashed in memory)
+interface SessionRecord {
+  createdAt: number;
+  expiresAt: number;
+  ip: string;
+}
+const activeSessions = new Map<string, SessionRecord>();
+const SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function createSession(ip: string): { token: string; expiresAt: number } {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  activeSessions.set(hashToken(token), { createdAt: Date.now(), expiresAt, ip });
+  return { token, expiresAt };
+}
+
+function verifyBearerToken(req: express.Request): boolean {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return false;
+  const token = auth.slice(7).trim();
+  if (token.length < 32) return false;
+  const key = hashToken(token);
+  const sess = activeSessions.get(key);
+  if (!sess) return false;
+  if (Date.now() > sess.expiresAt) {
+    activeSessions.delete(key);
+    return false;
+  }
+  return true;
+}
+
+// Simple per-IP rate limiting for auth endpoints
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(ip: string, max = 8, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const entry = authAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    authAttempts.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= max) return false;
+  entry.count++;
+  return true;
+}
+
+function isEnvPasswordConfigured(): boolean {
+  return Boolean((process.env.ADMIN_PASSWORD || '').trim());
+}
+
+function getAuthState() {
+  const envConfigured = isEnvPasswordConfigured();
+  const claimed = Boolean(adminStore.claimedPassword);
+  return {
+    envConfigured,
+    encryptionEnvConfigured: Boolean((process.env.ENCRYPTION_KEY || '').trim()),
+    needsFirstRunClaim: !envConfigured && !claimed,
+    claimed,
+  };
+}
+
+// ==================== MULTIPLAYER ROOMS (SERVER-AUTHORITATIVE) ====================
+interface RoomPlayer {
+  clientId: string;
+  name: string;
+  color: Color | 'spectator';
+  connected: boolean;
+}
+
+interface ChatMessage {
+  id: string;
+  sender: string;
+  color: Color | 'spectator' | 'system';
+  text: string;
+  timestamp: number;
+}
+
+interface MultiplayerRoom {
+  id: string;
+  name: string;
+  isPublic: boolean;
+  createdAt: number;
+  updatedAt: number;
+  initialFen: string;
+  rows: number;
+  cols: number;
+  timeInitialSec: number;
+  timeIncrementSec: number;
+  whiteTimeMs: number;
+  blackTimeMs: number;
+  lastTickAt: number | null;
+  state: GameState;
+  whitePlayer: RoomPlayer | null;
+  blackPlayer: RoomPlayer | null;
+  spectators: Map<string, RoomPlayer>;
+  chat: ChatMessage[];
+  drawOfferBy: Color | null;
+  totalMoves: number;
+}
+
+const rooms = new Map<string, MultiplayerRoom>();
+const clientSockets = new Map<WebSocket, { clientId: string; roomId: string | null; name: string }>();
+
+let serverStats = {
+  startedAt: Date.now(),
+  totalGamesCreated: 0,
+  totalMovesProcessed: 0,
+  peakConcurrentConnections: 0,
+};
+
+function generateRoomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += alphabet[crypto.randomInt(0, alphabet.length)];
+  }
+  return rooms.has(code) ? generateRoomCode() : code;
+}
+
+function sanitizeText(input: unknown, maxLen: number): string {
+  if (typeof input !== 'string') return '';
+  return input.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
+}
+
+function updateRoomClock(room: MultiplayerRoom) {
+  if (room.timeInitialSec <= 0) return;
+  if (room.state.status !== 'playing' && room.state.status !== 'check') {
+    room.lastTickAt = null;
+    return;
+  }
+  if (!room.whitePlayer || !room.blackPlayer) return;
+  if (room.state.history.length === 0) {
+    room.lastTickAt = null;
+    return;
+  }
+  const now = Date.now();
+  if (room.lastTickAt !== null) {
+    const elapsed = now - room.lastTickAt;
+    if (room.state.turn === 'w') {
+      room.whiteTimeMs = Math.max(0, room.whiteTimeMs - elapsed);
+      if (room.whiteTimeMs === 0) {
+        room.state.status = 'timeout';
+        room.state.winner = 'b';
+        room.lastTickAt = null;
+      }
+    } else {
+      room.blackTimeMs = Math.max(0, room.blackTimeMs - elapsed);
+      if (room.blackTimeMs === 0) {
+        room.state.status = 'timeout';
+        room.state.winner = 'w';
+        room.lastTickAt = null;
+      }
+    }
+  }
+  room.lastTickAt = room.state.status === 'playing' || room.state.status === 'check' ? now : null;
+}
+
+function serializeRoom(room: MultiplayerRoom) {
+  updateRoomClock(room);
+  return {
+    id: room.id,
+    name: room.name,
+    isPublic: room.isPublic,
+    createdAt: room.createdAt,
+    updatedAt: room.updatedAt,
+    initialFen: room.initialFen,
+    rows: room.rows,
+    cols: room.cols,
+    timeInitialSec: room.timeInitialSec,
+    timeIncrementSec: room.timeIncrementSec,
+    whiteTimeMs: room.whiteTimeMs,
+    blackTimeMs: room.blackTimeMs,
+    serverNow: Date.now(),
+    state: room.state,
+    fen: stateToFen(room.state),
+    whitePlayer: room.whitePlayer,
+    blackPlayer: room.blackPlayer,
+    spectatorCount: room.spectators.size,
+    chat: room.chat.slice(-60),
+    drawOfferBy: room.drawOfferBy,
+  };
+}
+
+function serializeRoomSummary(room: MultiplayerRoom) {
+  updateRoomClock(room);
+  return {
+    id: room.id,
+    name: room.name,
+    isPublic: room.isPublic,
+    rows: room.rows,
+    cols: room.cols,
+    timeInitialSec: room.timeInitialSec,
+    timeIncrementSec: room.timeIncrementSec,
+    whiteName: room.whitePlayer?.name ?? null,
+    blackName: room.blackPlayer?.name ?? null,
+    spectatorCount: room.spectators.size,
+    status: room.state.status,
+    movesCount: room.state.history.length,
+    updatedAt: room.updatedAt,
+  };
+}
+
+function broadcastToRoom(roomId: string, payload: unknown) {
+  const raw = JSON.stringify(payload);
+  for (const [ws, info] of clientSockets.entries()) {
+    if (info.roomId === roomId && ws.readyState === WebSocket.OPEN) {
+      ws.send(raw);
+    }
+  }
+}
+
+function broadcastAll(payload: unknown) {
+  const raw = JSON.stringify(payload);
+  for (const ws of clientSockets.keys()) {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(raw);
+    }
+  }
+}
+
+function broadcastLobbyList() {
+  const list = Array.from(rooms.values())
+    .filter((r) => r.isPublic)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 30)
+    .map(serializeRoomSummary);
+  broadcastAll({ type: 'lobby:update', rooms: list, onlineCount: clientSockets.size });
+}
+
+// Express App
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', true);
+app.use(express.json({ limit: '64kb' }));
+
+// Security headers (no X-Frame-Options to preserve iframe embedding)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Public health & app config endpoint (non-sensitive only)
+app.get('/api/config', (_req, res) => {
+  res.json({
+    maintenanceMode: adminStore.config.maintenanceMode,
+    allowPublicRooms: adminStore.config.allowPublicRooms,
+    allowChat: adminStore.config.allowChat,
+    maxBoardDimension: adminStore.config.maxBoardDimension,
+    defaultAnimationMs: adminStore.config.defaultAnimationMs,
+    announcement: adminStore.config.announcement,
+    onlineCount: clientSockets.size,
+    activeRooms: rooms.size,
+  });
+});
+
+app.get('/api/rooms', (_req, res) => {
+  const list = Array.from(rooms.values())
+    .filter((r) => r.isPublic)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .map(serializeRoomSummary);
+  res.json({ rooms: list, onlineCount: clientSockets.size });
+});
+
+// ==================== ADMIN AUTH & PROTECTED ROUTES ====================
+app.get('/api/admin/status', (_req, res) => {
+  res.json(getAuthState());
+});
+
+app.post('/api/admin/claim', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(ip, 5, 60_000)) {
+    res.status(429).json({ error: 'Demasiados intentos. Espera un minuto.' });
+    return;
+  }
+  const authState = getAuthState();
+  if (!authState.needsFirstRunClaim) {
+    res.status(403).json({ error: 'La contraseña de administrador ya está configurada.' });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (password.length < 8) {
+    res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres.' });
+    return;
+  }
+  adminStore.claimedPassword = hashPassword(password);
+  adminStore.claimedAt = new Date().toISOString();
+  saveAdminStore();
+  const sess = createSession(ip);
+  logAudit('admin:claim', 'Contraseña de administrador inicial reclamada y cifrada (AES-256-GCM).', ip);
+  res.json({ token: sess.token, expiresAt: sess.expiresAt });
+});
+
+app.post('/api/admin/login', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(ip, 8, 60_000)) {
+    res.status(429).json({ error: 'Demasiados intentos de acceso. Espera un minuto.' });
+    return;
+  }
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!password) {
+    res.status(400).json({ error: 'Introduce la contraseña.' });
+    return;
+  }
+
+  const envPwd = (process.env.ADMIN_PASSWORD || '').trim();
+  let valid = false;
+  if (envPwd) {
+    valid = timingSafeEqualsString(password, envPwd);
+  } else if (adminStore.claimedPassword) {
+    valid = verifyPasswordHash(password, adminStore.claimedPassword);
+  } else {
+    res.status(403).json({ error: 'Primero debes configurar una contraseña inicial.' });
+    return;
+  }
+
+  if (!valid) {
+    logAudit('admin:login_failed', 'Intento de inicio de sesión fallido.', ip);
+    res.status(401).json({ error: 'Contraseña incorrecta.' });
+    return;
+  }
+
+  const sess = createSession(ip);
+  logAudit('admin:login', 'Inicio de sesión de administrador correcto.', ip);
+  res.json({ token: sess.token, expiresAt: sess.expiresAt });
+});
+
+function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!verifyBearerToken(req)) {
+    res.status(401).json({ error: 'Sesión no autorizada o expirada.' });
+    return;
+  }
+  next();
+}
+
+app.post('/api/admin/logout', requireAdmin, (req, res) => {
+  const auth = req.headers.authorization || '';
+  const token = auth.slice(7).trim();
+  activeSessions.delete(hashToken(token));
+  logAudit('admin:logout', 'Sesión cerrada por el administrador.', req.ip || 'unknown');
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    server: {
+      uptimeSec: Math.round((Date.now() - serverStats.startedAt) / 1000),
+      nodeVersion: process.version,
+      memoryRssMb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+      memoryHeapMb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+      connectedSockets: clientSockets.size,
+      peakConnections: serverStats.peakConcurrentConnections,
+      activeRooms: rooms.size,
+      totalGamesCreated: serverStats.totalGamesCreated,
+      totalMovesProcessed: serverStats.totalMovesProcessed,
+    },
+    security: {
+      cipher: 'AES-256-GCM',
+      kdf: 'scrypt (timingSafeEqual)',
+      envPasswordSet: isEnvPasswordConfigured(),
+      encryptionKeySet: Boolean((process.env.ENCRYPTION_KEY || '').trim()),
+      storeEncryptedExists: fs.existsSync(STORE_PATH),
+      activeAdminSessions: activeSessions.size,
+    },
+    config: adminStore.config,
+    rooms: Array.from(rooms.values()).map(serializeRoomSummary),
+    auditLogs: auditLogs.slice(0, 60),
+  });
+});
+
+app.post('/api/admin/config', requireAdmin, (req, res) => {
+  const body = req.body || {};
+  if (typeof body.maintenanceMode === 'boolean') adminStore.config.maintenanceMode = body.maintenanceMode;
+  if (typeof body.allowPublicRooms === 'boolean') adminStore.config.allowPublicRooms = body.allowPublicRooms;
+  if (typeof body.allowChat === 'boolean') adminStore.config.allowChat = body.allowChat;
+  if (typeof body.maxBoardDimension === 'number') {
+    adminStore.config.maxBoardDimension = Math.max(4, Math.min(12, Math.round(body.maxBoardDimension)));
+  }
+  if (typeof body.defaultAnimationMs === 'number') {
+    adminStore.config.defaultAnimationMs = Math.max(0, Math.min(800, Math.round(body.defaultAnimationMs)));
+  }
+  if (typeof body.announcement === 'string') {
+    adminStore.config.announcement = sanitizeText(body.announcement, 240);
+  }
+  saveAdminStore();
+  logAudit('admin:config_update', 'Configuración del sistema actualizada y cifrada.', req.ip || 'unknown');
+  broadcastAll({ type: 'config:update', config: adminStore.config });
+  res.json({ ok: true, config: adminStore.config });
+});
+
+app.post('/api/admin/broadcast', requireAdmin, (req, res) => {
+  const message = sanitizeText(req.body?.message, 240);
+  if (!message) {
+    res.status(400).json({ error: 'Mensaje vacío.' });
+    return;
+  }
+  broadcastAll({
+    type: 'system:announcement',
+    message,
+    timestamp: Date.now(),
+  });
+  logAudit('admin:broadcast', `Anuncio global: "${message}"`, req.ip || 'unknown');
+  res.json({ ok: true });
+});
+
+app.delete('/api/admin/rooms/:id', requireAdmin, (req, res) => {
+  const roomId = sanitizeText(req.params.id, 16).toUpperCase();
+  const room = rooms.get(roomId);
+  if (!room) {
+    res.status(404).json({ error: 'Sala no encontrada.' });
+    return;
+  }
+  broadcastToRoom(roomId, {
+    type: 'room:closed',
+    reason: 'La sala fue cerrada por el administrador.',
+  });
+  rooms.delete(roomId);
+  broadcastLobbyList();
+  logAudit('admin:room_close', `Sala ${roomId} cerrada manualmente.`, req.ip || 'unknown');
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/devtools/encryption-check', requireAdmin, (req, res) => {
+  const sample = sanitizeText(req.body?.sample || 'Prueba AES-256-GCM', 200);
+  const encrypted = encryptJson({ sample, ts: Date.now() });
+  const decrypted = decryptJson<{ sample: string; ts: number }>(encrypted);
+  logAudit('devtools:encryption_check', 'Verificación de cifrado AES-256-GCM ejecutada.', req.ip || 'unknown');
+  res.json({
+    ok: decrypted?.sample === sample,
+    algorithm: encrypted.alg,
+    ivLengthBytes: Buffer.from(encrypted.iv, 'hex').length,
+    tagLengthBytes: Buffer.from(encrypted.tag, 'hex').length,
+    ciphertextPreview: encrypted.data.slice(0, 32) + '…',
+    roundTripMatch: decrypted?.sample === sample,
+  });
+});
+
+app.post('/api/admin/devtools/clear-empty-rooms', requireAdmin, (req, res) => {
+  let removed = 0;
+  for (const [id, room] of rooms.entries()) {
+    const anyConnected =
+      Boolean(room.whitePlayer?.connected) ||
+      Boolean(room.blackPlayer?.connected) ||
+      room.spectators.size > 0;
+    if (!anyConnected) {
+      rooms.delete(id);
+      removed++;
+    }
+  }
+  broadcastLobbyList();
+  logAudit('devtools:cleanup_rooms', `${removed} salas vacías eliminadas.`, req.ip || 'unknown');
+  res.json({ ok: true, removed });
+});
+
+// ==================== HTTP + WEBSOCKET SERVER ====================
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+wss.on('connection', (ws) => {
+  const clientId = crypto.randomUUID();
+  clientSockets.set(ws, { clientId, roomId: null, name: 'Jugador' });
+  if (clientSockets.size > serverStats.peakConcurrentConnections) {
+    serverStats.peakConcurrentConnections = clientSockets.size;
+  }
+
+  ws.send(
+    JSON.stringify({
+      type: 'connected',
+      clientId,
+      onlineCount: clientSockets.size,
+      config: adminStore.config,
+    }),
+  );
+  broadcastLobbyList();
+
+  ws.on('message', (raw) => {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(String(raw));
+    } catch {
+      return;
+    }
+
+    const client = clientSockets.get(ws);
+    if (!client) return;
+    const type = String(msg.type || '');
+
+    if (type === 'lobby:list') {
+      const list = Array.from(rooms.values())
+        .filter((r) => r.isPublic)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .map(serializeRoomSummary);
+      ws.send(JSON.stringify({ type: 'lobby:update', rooms: list, onlineCount: clientSockets.size }));
+      return;
+    }
+
+    if (type === 'room:create') {
+      if (adminStore.config.maintenanceMode) {
+        ws.send(JSON.stringify({ type: 'error', message: 'El servidor está en mantenimiento.' }));
+        return;
+      }
+      const playerName = sanitizeText(msg.playerName, 24) || 'Jugador';
+      const roomName = sanitizeText(msg.roomName, 36) || `Partida de ${playerName}`;
+      const isPublic = msg.isPublic !== false && adminStore.config.allowPublicRooms;
+      const rows = Math.max(4, Math.min(adminStore.config.maxBoardDimension, Number(msg.rows) || 8));
+      const cols = Math.max(4, Math.min(adminStore.config.maxBoardDimension, Number(msg.cols) || 8));
+      const timeInitialSec = Math.max(0, Math.min(7200, Number(msg.timeInitialSec) || 0));
+      const timeIncrementSec = Math.max(0, Math.min(180, Number(msg.timeIncrementSec) || 0));
+      const fenInput = typeof msg.fen === 'string' && msg.fen.trim().length > 0 ? msg.fen.trim() : '';
+      const preferColor: 'w' | 'b' | 'random' =
+        msg.preferColor === 'b' ? 'b' : msg.preferColor === 'w' ? 'w' : 'random';
+
+      let initialState: GameState;
+      try {
+        initialState = fenInput ? parseFen(fenInput, rows, cols) : createStandardState();
+      } catch {
+        initialState = createStandardState();
+      }
+
+      const id = generateRoomCode();
+      const assignedColor: Color =
+        preferColor === 'random' ? (crypto.randomInt(0, 2) === 0 ? 'w' : 'b') : preferColor;
+
+      const player: RoomPlayer = {
+        clientId: client.clientId,
+        name: playerName,
+        color: assignedColor,
+        connected: true,
+      };
+
+      const room: MultiplayerRoom = {
+        id,
+        name: roomName,
+        isPublic,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        initialFen: stateToFen(initialState),
+        rows: initialState.rows,
+        cols: initialState.cols,
+        timeInitialSec,
+        timeIncrementSec,
+        whiteTimeMs: timeInitialSec * 1000,
+        blackTimeMs: timeInitialSec * 1000,
+        lastTickAt: null,
+        state: initialState,
+        whitePlayer: assignedColor === 'w' ? player : null,
+        blackPlayer: assignedColor === 'b' ? player : null,
+        spectators: new Map(),
+        chat: [
+          {
+            id: crypto.randomUUID(),
+            sender: 'Sistema',
+            color: 'system',
+            text: `Sala ${id} creada (${initialState.cols}×${initialState.rows}). Comparte el código para invitar a tu oponente.`,
+            timestamp: Date.now(),
+          },
+        ],
+        drawOfferBy: null,
+        totalMoves: 0,
+      };
+
+      rooms.set(id, room);
+      serverStats.totalGamesCreated++;
+      client.roomId = id;
+      client.name = playerName;
+
+      ws.send(JSON.stringify({ type: 'room:joined', role: assignedColor, room: serializeRoom(room) }));
+      broadcastLobbyList();
+      return;
+    }
+
+    if (type === 'room:join') {
+      const roomId = sanitizeText(msg.roomId, 16).toUpperCase();
+      const room = rooms.get(roomId);
+      if (!room) {
+        ws.send(JSON.stringify({ type: 'error', message: `No se encontró la sala ${roomId}.` }));
+        return;
+      }
+      const playerName = sanitizeText(msg.playerName, 24) || 'Invitado';
+      const asSpectator = Boolean(msg.spectator);
+
+      // Leave previous room if any
+      if (client.roomId && client.roomId !== roomId) {
+        leaveRoom(ws, client);
+      }
+
+      let role: Color | 'spectator' = 'spectator';
+      if (!asSpectator && !room.whitePlayer) {
+        role = 'w';
+        room.whitePlayer = { clientId: client.clientId, name: playerName, color: 'w', connected: true };
+      } else if (!asSpectator && !room.blackPlayer) {
+        role = 'b';
+        room.blackPlayer = { clientId: client.clientId, name: playerName, color: 'b', connected: true };
+      } else {
+        room.spectators.set(client.clientId, {
+          clientId: client.clientId,
+          name: playerName,
+          color: 'spectator',
+          connected: true,
+        });
+      }
+
+      client.roomId = roomId;
+      client.name = playerName;
+      room.updatedAt = Date.now();
+      room.chat.push({
+        id: crypto.randomUUID(),
+        sender: 'Sistema',
+        color: 'system',
+        text:
+          role === 'spectator'
+            ? `${playerName} entró como espectador.`
+            : `${playerName} se unió con ${role === 'w' ? 'blancas' : 'negras'}.`,
+        timestamp: Date.now(),
+      });
+
+      ws.send(JSON.stringify({ type: 'room:joined', role, room: serializeRoom(room) }));
+      broadcastToRoom(roomId, { type: 'room:state', room: serializeRoom(room) });
+      broadcastLobbyList();
+      return;
+    }
+
+    if (type === 'room:leave') {
+      leaveRoom(ws, client);
+      broadcastLobbyList();
+      return;
+    }
+
+    if (type === 'room:move') {
+      if (!client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room) return;
+      updateRoomClock(room);
+
+      if (room.state.status !== 'playing' && room.state.status !== 'check') {
+        ws.send(JSON.stringify({ type: 'error', message: 'La partida ya ha terminado.' }));
+        return;
+      }
+
+      const isWhite = room.whitePlayer?.clientId === client.clientId;
+      const isBlack = room.blackPlayer?.clientId === client.clientId;
+      if ((room.state.turn === 'w' && !isWhite) || (room.state.turn === 'b' && !isBlack)) {
+        ws.send(JSON.stringify({ type: 'error', message: 'No es tu turno.' }));
+        return;
+      }
+
+      const from = msg.from as { r: number; c: number } | undefined;
+      const to = msg.to as { r: number; c: number } | undefined;
+      const promotion = typeof msg.promotion === 'string' ? (msg.promotion as PieceType) : undefined;
+      if (!from || !to || typeof from.r !== 'number' || typeof from.c !== 'number' || typeof to.r !== 'number' || typeof to.c !== 'number') {
+        return;
+      }
+
+      const result = makeMove(room.state, from, to, promotion);
+      if (!result) {
+        ws.send(JSON.stringify({ type: 'error', message: 'Movimiento ilegal.' }));
+        return;
+      }
+
+      const prevTurn = room.state.turn;
+      if (room.timeInitialSec > 0 && room.timeIncrementSec > 0 && room.state.history.length > 0) {
+        if (prevTurn === 'w') room.whiteTimeMs += room.timeIncrementSec * 1000;
+        else room.blackTimeMs += room.timeIncrementSec * 1000;
+      }
+      room.state = result.state;
+      room.drawOfferBy = null;
+      room.updatedAt = Date.now();
+      room.lastTickAt =
+        room.timeInitialSec > 0 && (room.state.status === 'playing' || room.state.status === 'check')
+          ? Date.now()
+          : null;
+      room.totalMoves++;
+      serverStats.totalMovesProcessed++;
+
+      broadcastToRoom(room.id, {
+        type: 'room:move_applied',
+        move: result.move,
+        san: result.san,
+        room: serializeRoom(room),
+      });
+      broadcastLobbyList();
+      return;
+    }
+
+    if (type === 'room:chat') {
+      if (!adminStore.config.allowChat || !client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room) return;
+      const text = sanitizeText(msg.text, 240);
+      if (!text) return;
+
+      const color: Color | 'spectator' =
+        room.whitePlayer?.clientId === client.clientId
+          ? 'w'
+          : room.blackPlayer?.clientId === client.clientId
+            ? 'b'
+            : 'spectator';
+
+      const chatMsg: ChatMessage = {
+        id: crypto.randomUUID(),
+        sender: client.name,
+        color,
+        text,
+        timestamp: Date.now(),
+      };
+      room.chat.push(chatMsg);
+      if (room.chat.length > 100) room.chat.shift();
+      broadcastToRoom(room.id, { type: 'room:chat_msg', message: chatMsg });
+      return;
+    }
+
+    if (type === 'room:resign') {
+      if (!client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room) return;
+      const isWhite = room.whitePlayer?.clientId === client.clientId;
+      const isBlack = room.blackPlayer?.clientId === client.clientId;
+      if (!isWhite && !isBlack) return;
+      room.state.status = 'resigned';
+      room.state.winner = isWhite ? 'b' : 'w';
+      room.lastTickAt = null;
+      room.updatedAt = Date.now();
+      room.chat.push({
+        id: crypto.randomUUID(),
+        sender: 'Sistema',
+        color: 'system',
+        text: `${client.name} se rindió.`,
+        timestamp: Date.now(),
+      });
+      broadcastToRoom(room.id, { type: 'room:state', room: serializeRoom(room) });
+      return;
+    }
+
+    if (type === 'room:offer_draw') {
+      if (!client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room) return;
+      const color: Color | null =
+        room.whitePlayer?.clientId === client.clientId
+          ? 'w'
+          : room.blackPlayer?.clientId === client.clientId
+            ? 'b'
+            : null;
+      if (!color) return;
+      room.drawOfferBy = color;
+      room.updatedAt = Date.now();
+      broadcastToRoom(room.id, { type: 'room:state', room: serializeRoom(room) });
+      return;
+    }
+
+    if (type === 'room:respond_draw') {
+      if (!client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room || !room.drawOfferBy) return;
+      const color: Color | null =
+        room.whitePlayer?.clientId === client.clientId
+          ? 'w'
+          : room.blackPlayer?.clientId === client.clientId
+            ? 'b'
+            : null;
+      if (!color || color === room.drawOfferBy) return;
+      if (msg.accept) {
+        room.state.status = 'draw_agreed';
+        room.state.winner = null;
+        room.lastTickAt = null;
+        room.chat.push({
+          id: crypto.randomUUID(),
+          sender: 'Sistema',
+          color: 'system',
+          text: 'Tablas acordadas por ambos jugadores.',
+          timestamp: Date.now(),
+        });
+      }
+      room.drawOfferBy = null;
+      room.updatedAt = Date.now();
+      broadcastToRoom(room.id, { type: 'room:state', room: serializeRoom(room) });
+      return;
+    }
+
+    if (type === 'room:rematch') {
+      if (!client.roomId) return;
+      const room = rooms.get(client.roomId);
+      if (!room) return;
+      const isPlayer =
+        room.whitePlayer?.clientId === client.clientId ||
+        room.blackPlayer?.clientId === client.clientId;
+      if (!isPlayer) return;
+
+      // Swap colors and reset board
+      const oldW = room.whitePlayer;
+      const oldB = room.blackPlayer;
+      room.whitePlayer = oldB ? { ...oldB, color: 'w' } : null;
+      room.blackPlayer = oldW ? { ...oldW, color: 'b' } : null;
+      room.state = parseFen(room.initialFen, room.rows, room.cols);
+      room.whiteTimeMs = room.timeInitialSec * 1000;
+      room.blackTimeMs = room.timeInitialSec * 1000;
+      room.lastTickAt = null;
+      room.drawOfferBy = null;
+      room.updatedAt = Date.now();
+      room.chat.push({
+        id: crypto.randomUUID(),
+        sender: 'Sistema',
+        color: 'system',
+        text: 'Revancha iniciada. ¡Se han intercambiado los colores!',
+        timestamp: Date.now(),
+      });
+      broadcastToRoom(room.id, { type: 'room:rematched', room: serializeRoom(room) });
+      return;
+    }
+  });
+
+  ws.on('close', () => {
+    const client = clientSockets.get(ws);
+    if (client) {
+      leaveRoom(ws, client);
+      clientSockets.delete(ws);
+    }
+    broadcastLobbyList();
+  });
+});
+
+function leaveRoom(_ws: WebSocket, client: { clientId: string; roomId: string | null; name: string }) {
+  if (!client.roomId) return;
+  const room = rooms.get(client.roomId);
+  const oldRoomId = client.roomId;
+  client.roomId = null;
+  if (!room) return;
+
+  if (room.whitePlayer?.clientId === client.clientId) room.whitePlayer = null;
+  else if (room.blackPlayer?.clientId === client.clientId) room.blackPlayer = null;
+  else room.spectators.delete(client.clientId);
+
+  room.updatedAt = Date.now();
+  const empty = !room.whitePlayer && !room.blackPlayer && room.spectators.size === 0;
+  if (empty) {
+    rooms.delete(oldRoomId);
+  } else {
+    broadcastToRoom(oldRoomId, { type: 'room:state', room: serializeRoom(room) });
+  }
+}
+
+async function start() {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Ajedrez Infinito activo en http://0.0.0.0:${PORT}`);
+    logAudit(
+      'server:start',
+      `Servidor iniciado. Cifrado AES-256-GCM activo (${isEnvPasswordConfigured() ? 'ADMIN_PASSWORD por entorno' : 'Pendiente de reclamo inicial'}).`,
+    );
+  });
+}
+
+start();
