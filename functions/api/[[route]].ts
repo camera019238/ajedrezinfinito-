@@ -1,6 +1,7 @@
 import {
   createStandardState,
   makeMove,
+  makeMoveForced,
   parseFen,
   stateToFen,
 } from '../../src/chess/engine.ts';
@@ -657,7 +658,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const from = body.from as { r: number; c: number };
       const to = body.to as { r: number; c: number };
       const promo = typeof body.promotion === 'string' ? (body.promotion as PieceType) : undefined;
-      const result = makeMove(room.state, from, to, promo);
+      const allowFree = Boolean(body.allowFree);
+      const result = allowFree
+        ? makeMoveForced(room.state, from, to, promo)
+        : makeMove(room.state, from, to, promo);
       if (!result) return jsonResponse({ error: 'Movimiento ilegal.' }, 400, origin);
 
       room.state = result.state;
