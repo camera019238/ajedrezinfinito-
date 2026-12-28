@@ -1235,3 +1235,51 @@ export function importPgn(pgn: string): { initialState: GameState; finalState: G
   return { initialState, finalState: current, meta };
 }
 
+export function replaySanMoves(
+  initialFen: string,
+  rows: number,
+  cols: number,
+  movesText: string,
+  statusOverride?: GameStatus,
+  winnerOverride?: Color | null,
+): { initialState: GameState; finalState: GameState } {
+  const initialState = parseFen(initialFen, rows, cols);
+  let current = cloneGameState(initialState);
+
+  const tokens = movesText
+    .replace(/^\s*\[[^\]]*\]\s*$/gm, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, ' ')
+    .replace(/\d+\.(\.\.)?/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.replace(/[!?]+$/g, '').trim())
+    .filter((t) => t.length > 0);
+
+  const normalizeSan = (s: string) =>
+    s
+      .replace(/0-0-0/g, 'O-O-O')
+      .replace(/0-0/g, 'O-O')
+      .replace(/[+#]+$/g, '');
+
+  for (const tok of tokens) {
+    const normTok = normalizeSan(tok);
+    const legal = getLegalMoves(current);
+    const matched = legal.find((m) => {
+      const san = formatMoveSan(current, m);
+      return san === tok || normalizeSan(san) === normTok;
+    });
+    if (!matched) break;
+    const res = makeMove(current, matched.from, matched.to, matched.promotion);
+    if (!res) break;
+    current = res.state;
+  }
+
+  if (statusOverride && statusOverride !== 'playing' && statusOverride !== 'check') {
+    current.status = statusOverride;
+    current.winner = winnerOverride ?? null;
+  }
+
+  return { initialState, finalState: current };
+}
+
+

@@ -1,0 +1,297 @@
+import React, { createContext, useCallback, useContext, useState } from 'react';
+import type { VisualSettings } from '../chess/types.ts';
+import type { CloudSavedGame, UserStats } from '../firebase/FirebaseContext.tsx';
+import { sanitizeUserStats, sanitizeVisualSettings } from '../firebase/FirebaseContext.tsx';
+
+export interface LocalAccountUser {
+  id: string;
+  username: string;
+  displayName: string;
+  settings: VisualSettings | null;
+  stats: UserStats;
+  games: CloudSavedGame[];
+  createdAt: string;
+}
+
+interface LocalAuthContextValue {
+  localUser: LocalAccountUser | null;
+  localToken: string | null;
+  localLoading: boolean;
+  localError: string | null;
+  clearLocalError: () => void;
+  loginLocal: (username: string, password: string) => Promise<boolean>;
+  registerLocal: (username: string, password: string, displayName?: string) => Promise<boolean>;
+  logoutLocal: () => Promise<void>;
+  saveLocalAccountSettings: (settings: VisualSettings) => Promise<void>;
+  saveLocalAccountGame: (game: Omit<CloudSavedGame, 'ownerId' | 'syncedToCloud'>) => Promise<void>;
+  deleteLocalAccountGame: (gameId: string) => Promise<void>;
+  recordLocalAccountOutcome: (outcome: 'win' | 'loss' | 'draw', isMultiplayer: boolean) => Promise<void>;
+}
+
+const LocalAuthContext = createContext<LocalAuthContextValue | null>(null);
+
+function normalizeServerUser(raw: Record<string, unknown>): LocalAccountUser {
+  const rawGames = Array.isArray(raw.games) ? (raw.games as Record<string, unknown>[]) : [];
+  return {
+    id: String(raw.id || ''),
+    username: String(raw.username || ''),
+    displayName: String(raw.displayName || raw.username || 'Jugador'),
+    settings: raw.settings ? sanitizeVisualSettings(raw.settings as Partial<VisualSettings>) : null,
+    stats: sanitizeUserStats(raw.stats as Partial<UserStats>),
+    games: rawGames.map((g) => ({
+      id: String(g.id || ''),
+      ownerId: String(raw.id || ''),
+      title: String(g.title || 'Partida'),
+      date: String(g.date || ''),
+      fen: String(g.fen || ''),
+      initialFen: String(g.initialFen || ''),
+      rows: Number(g.rows) || 8,
+      cols: Number(g.cols) || 8,
+      movesCount: Number(g.movesCount) || 0,
+      result: (['1-0', '0-1', '1/2-1/2', '*'].includes(String(g.result))
+        ? String(g.result)
+        : '*') as CloudSavedGame['result'],
+      pgn: String(g.pgn || ''),
+      mode: (['bot', 'local', 'analysis', 'multiplayer'].includes(String(g.mode))
+        ? String(g.mode)
+        : 'bot') as CloudSavedGame['mode'],
+      opponentName: String(g.opponentName || ''),
+      syncedToCloud: false,
+    })),
+    createdAt: String(raw.createdAt || ''),
+  };
+}
+
+export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [localUser, setLocalUser] = useState<LocalAccountUser | null>(null);
+  const [localToken, setLocalToken] = useState<string | null>(null);
+  const [localLoading, setLocalLoading] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  const clearLocalError = useCallback(() => setLocalError(null), []);
+
+  const loginLocal = useCallback(async (username: string, password: string): Promise<boolean> => {
+    setLocalLoading(true);
+    setLocalError(null);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setLocalError(String(data?.error || 'No se pudo iniciar sesión.'));
+        return false;
+      }
+      setLocalToken(String(data.token));
+      setLocalUser(normalizeServerUser(data.user as Record<string, unknown>));
+      return true;
+    } catch {
+      setLocalError('Sin conexión con el servidor de sesiones.');
+      return false;
+    } finally {
+      setLocalLoading(false);
+    }
+  }, []);
+
+  const registerLocal = useCallback(
+    async (username: string, password: string, displayName?: string): Promise<boolean> => {
+      setLocalLoading(true);
+      setLocalError(null);
+      try {
+        const res = await fetch('/api/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password, displayName }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setLocalError(String(data?.error || 'No se pudo crear la cuenta.'));
+          return false;
+        }
+        setLocalToken(String(data.token));
+        setLocalUser(normalizeServerUser(data.user as Record<string, unknown>));
+        return true;
+      } catch {
+        setLocalError('Sin conexión con el servidor de sesiones.');
+        return false;
+      } finally {
+        setLocalLoading(false);
+      }
+    },
+    [],
+  );
+
+  const logoutLocal = useCallback(async () => {
+    const tok = localToken;
+    setLocalToken(null);
+    setLocalUser(null);
+    if (!tok) return;
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+    } catch {
+      // ignore network errors on logout
+    }
+  }, [localToken]);
+
+  const saveLocalAccountSettings = useCallback(
+    async (settings: VisualSettings) => {
+      if (!localToken) return;
+      try {
+        const res = await fetch('/api/auth/settings', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localToken}`,
+          },
+          body: JSON.stringify({ settings: sanitizeVisualSettings(settings) }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setLocalUser((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  settings: sanitizeVisualSettings(data.settings as Partial<VisualSettings>),
+                }
+              : prev,
+          );
+        }
+      } catch {
+        // ignore transient sync failures
+      }
+    },
+    [localToken],
+  );
+
+  const saveLocalAccountGame = useCallback(
+    async (game: Omit<CloudSavedGame, 'ownerId' | 'syncedToCloud'>) => {
+      if (!localToken) return;
+      try {
+        const res = await fetch('/api/auth/games', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localToken}`,
+          },
+          body: JSON.stringify(game),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.games)) {
+            setLocalUser((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    games: (data.games as Record<string, unknown>[]).map((g) => ({
+                      id: String(g.id || ''),
+                      ownerId: prev.id,
+                      title: String(g.title || 'Partida'),
+                      date: String(g.date || ''),
+                      fen: String(g.fen || ''),
+                      initialFen: String(g.initialFen || ''),
+                      rows: Number(g.rows) || 8,
+                      cols: Number(g.cols) || 8,
+                      movesCount: Number(g.movesCount) || 0,
+                      result: (['1-0', '0-1', '1/2-1/2', '*'].includes(String(g.result))
+                        ? String(g.result)
+                        : '*') as CloudSavedGame['result'],
+                      pgn: String(g.pgn || ''),
+                      mode: (['bot', 'local', 'analysis', 'multiplayer'].includes(String(g.mode))
+                        ? String(g.mode)
+                        : 'bot') as CloudSavedGame['mode'],
+                      opponentName: String(g.opponentName || ''),
+                      syncedToCloud: false,
+                    })),
+                  }
+                : prev,
+            );
+          }
+        }
+      } catch {
+        // ignore transient save error
+      }
+    },
+    [localToken],
+  );
+
+  const deleteLocalAccountGame = useCallback(
+    async (gameId: string) => {
+      if (!localToken) return;
+      try {
+        const res = await fetch(`/api/auth/games/${encodeURIComponent(gameId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${localToken}` },
+        });
+        if (res.ok) {
+          setLocalUser((prev) =>
+            prev ? { ...prev, games: prev.games.filter((g) => g.id !== gameId) } : prev,
+          );
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [localToken],
+  );
+
+  const recordLocalAccountOutcome = useCallback(
+    async (outcome: 'win' | 'loss' | 'draw', isMultiplayer: boolean) => {
+      if (!localToken) return;
+      try {
+        const res = await fetch('/api/auth/stats', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localToken}`,
+          },
+          body: JSON.stringify({ outcome, isMultiplayer }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.stats) {
+            setLocalUser((prev) =>
+              prev ? { ...prev, stats: sanitizeUserStats(data.stats as Partial<UserStats>) } : prev,
+            );
+          }
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [localToken],
+  );
+
+  return (
+    <LocalAuthContext.Provider
+      value={{
+        localUser,
+        localToken,
+        localLoading,
+        localError,
+        clearLocalError,
+        loginLocal,
+        registerLocal,
+        logoutLocal,
+        saveLocalAccountSettings,
+        saveLocalAccountGame,
+        deleteLocalAccountGame,
+        recordLocalAccountOutcome,
+      }}
+    >
+      {children}
+    </LocalAuthContext.Provider>
+  );
+};
+
+export function useLocalAuth(): LocalAuthContextValue {
+  const ctx = useContext(LocalAuthContext);
+  if (!ctx) {
+    throw new Error('useLocalAuth debe usarse dentro de LocalAuthProvider.');
+  }
+  return ctx;
+}

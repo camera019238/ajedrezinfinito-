@@ -732,6 +732,383 @@ app.post('/api/admin/devtools/clear-empty-rooms', requireAdmin, (req, res) => {
   res.json({ ok: true, removed });
 });
 
+// ==================== INDEPENDENT USER AUTH & CLOUD-FREE STORAGE ====================
+const USERS_STORE_PATH = path.resolve(DATA_DIR, 'users-store.enc');
+
+interface LocalSavedGameRecord {
+  id: string;
+  title: string;
+  date: string;
+  fen: string;
+  initialFen: string;
+  rows: number;
+  cols: number;
+  movesCount: number;
+  result: '1-0' | '0-1' | '1/2-1/2' | '*';
+  pgn: string;
+  mode: 'bot' | 'local' | 'analysis' | 'multiplayer';
+  opponentName: string;
+}
+
+interface LocalUserStatsRecord {
+  gamesPlayed: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  multiplayerGames: number;
+  multiplayerWins: number;
+}
+
+interface LocalUserRecord {
+  id: string;
+  username: string;
+  usernameLower: string;
+  displayName: string;
+  passwordHash: PasswordHashRecord;
+  settings: Record<string, unknown> | null;
+  stats: LocalUserStatsRecord;
+  games: LocalSavedGameRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface UsersPersistedStore {
+  users: LocalUserRecord[];
+}
+
+let usersStore: UsersPersistedStore = { users: [] };
+
+function loadUsersStore() {
+  try {
+    if (!fs.existsSync(USERS_STORE_PATH)) return;
+    const raw = fs.readFileSync(USERS_STORE_PATH, 'utf8');
+    const env = JSON.parse(raw) as EncryptedEnvelope;
+    const parsed = decryptJson<UsersPersistedStore>(env);
+    if (parsed && Array.isArray(parsed.users)) {
+      usersStore = { users: parsed.users };
+    }
+  } catch {
+    usersStore = { users: [] };
+  }
+}
+
+function saveUsersStore() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const envelope = encryptJson(usersStore);
+    fs.writeFileSync(USERS_STORE_PATH, JSON.stringify(envelope, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.error('Error guardando usuarios cifrados:', err);
+  }
+}
+
+loadUsersStore();
+
+interface UserSessionRecord {
+  userId: string;
+  createdAt: number;
+  expiresAt: number;
+  ip: string;
+}
+const userSessions = new Map<string, UserSessionRecord>();
+const USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const userAuthAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkUserAuthRateLimit(ip: string, max = 10, windowMs = 60_000): boolean {
+  const now = Date.now();
+  const entry = userAuthAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    userAuthAttempts.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= max) return false;
+  entry.count++;
+  return true;
+}
+
+function createUserSession(userId: string, ip: string): { token: string; expiresAt: number } {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + USER_SESSION_TTL_MS;
+  userSessions.set(hashToken(token), { userId, createdAt: Date.now(), expiresAt, ip });
+  return { token, expiresAt };
+}
+
+function getAuthenticatedUserId(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (token.length < 32) return null;
+  const key = hashToken(token);
+  const sess = userSessions.get(key);
+  if (!sess) return null;
+  if (Date.now() > sess.expiresAt) {
+    userSessions.delete(key);
+    return null;
+  }
+  return sess.userId;
+}
+
+interface UserAuthedRequest extends express.Request {
+  authUserId?: string;
+}
+
+function requireUserAuth(req: UserAuthedRequest, res: express.Response, next: express.NextFunction) {
+  const userId = getAuthenticatedUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Sesión de usuario no válida o expirada.' });
+    return;
+  }
+  req.authUserId = userId;
+  next();
+}
+
+function serializePublicUser(u: LocalUserRecord) {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName,
+    settings: u.settings,
+    stats: u.stats,
+    games: u.games,
+    createdAt: u.createdAt,
+  };
+}
+
+function sanitizeUserVisualSettings(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const validThemes = new Set(['walnut', 'emerald', 'nordic', 'marble', 'sandstone', 'graphite', 'custom']);
+  const validPieces = new Set(['staunton', 'neo', 'editorial', 'minimal']);
+  const validSounds = new Set(['wood', 'tournament', 'crystal', 'retro']);
+  const validModes = new Set(['auto', 'light', 'dark']);
+
+  return {
+    themeMode: validModes.has(String(obj.themeMode)) ? String(obj.themeMode) : 'auto',
+    boardTheme: validThemes.has(String(obj.boardTheme)) ? String(obj.boardTheme) : 'emerald',
+    pieceSet: validPieces.has(String(obj.pieceSet)) ? String(obj.pieceSet) : 'neo',
+    soundPack: validSounds.has(String(obj.soundPack)) ? String(obj.soundPack) : 'wood',
+    soundEnabled: Boolean(obj.soundEnabled),
+    soundVolume: Math.max(0, Math.min(1, Number(obj.soundVolume) || 0)),
+    customLightSquare: sanitizeText(obj.customLightSquare || '#EEEED2', 40) || '#EEEED2',
+    customDarkSquare: sanitizeText(obj.customDarkSquare || '#769656', 40) || '#769656',
+    customFrameColor: sanitizeText(obj.customFrameColor || '#2C332B', 40) || '#2C332B',
+    customHighlightColor:
+      sanitizeText(obj.customHighlightColor || 'rgba(246, 246, 105, 0.55)', 64) || 'rgba(246, 246, 105, 0.55)',
+    showCoordinates: Boolean(obj.showCoordinates),
+    showLegalMoves: Boolean(obj.showLegalMoves),
+    showLastMove: Boolean(obj.showLastMove),
+    showCheckPulse: Boolean(obj.showCheckPulse),
+    showCaptureBurst: Boolean(obj.showCaptureBurst),
+    showEvalBar: Boolean(obj.showEvalBar),
+    showBestMoveArrow: Boolean(obj.showBestMoveArrow),
+    autoQueen: Boolean(obj.autoQueen),
+    animationMs: Math.round(Math.max(0, Math.min(600, Number(obj.animationMs) || 0))),
+    boardRadius: Math.round(Math.max(0, Math.min(20, Number(obj.boardRadius) || 0))),
+    flipOnTurnLocal: Boolean(obj.flipOnTurnLocal),
+  };
+}
+
+app.post('/api/auth/register', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkUserAuthRateLimit(ip, 8, 60_000)) {
+    res.status(429).json({ error: 'Demasiados intentos. Espera un minuto.' });
+    return;
+  }
+
+  const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const rawDisplay = typeof req.body?.displayName === 'string' ? sanitizeText(req.body.displayName, 40) : '';
+
+  if (!/^[a-zA-Z0-9_.-]{3,24}$/.test(rawUser)) {
+    res.status(400).json({ error: 'El usuario debe tener entre 3 y 24 caracteres (letras, números, . _ -).' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'La contraseña debe tener entre 6 y 128 caracteres.' });
+    return;
+  }
+
+  const usernameLower = rawUser.toLowerCase();
+  if (usersStore.users.some((u) => u.usernameLower === usernameLower)) {
+    res.status(409).json({ error: 'Ese nombre de usuario ya está registrado.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const newUser: LocalUserRecord = {
+    id: crypto.randomUUID(),
+    username: rawUser,
+    usernameLower,
+    displayName: rawDisplay || rawUser,
+    passwordHash: hashPassword(password),
+    settings: null,
+    stats: {
+      gamesPlayed: 0,
+      wins: 0,
+      losses: 0,
+      draws: 0,
+      multiplayerGames: 0,
+      multiplayerWins: 0,
+    },
+    games: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  usersStore.users.push(newUser);
+  saveUsersStore();
+
+  const sess = createUserSession(newUser.id, ip);
+  logAudit('user:register', `Cuenta independiente creada: ${rawUser}`, ip);
+  res.status(201).json({
+    token: sess.token,
+    expiresAt: sess.expiresAt,
+    user: serializePublicUser(newUser),
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const ip = req.ip || 'unknown';
+  if (!checkUserAuthRateLimit(ip, 12, 60_000)) {
+    res.status(429).json({ error: 'Demasiados intentos. Espera un minuto.' });
+    return;
+  }
+
+  const rawUser = typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!rawUser || !password) {
+    res.status(400).json({ error: 'Introduce usuario y contraseña.' });
+    return;
+  }
+
+  const found = usersStore.users.find((u) => u.usernameLower === rawUser);
+  if (!found || !verifyPasswordHash(password, found.passwordHash)) {
+    res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+    return;
+  }
+
+  const sess = createUserSession(found.id, ip);
+  res.json({
+    token: sess.token,
+    expiresAt: sess.expiresAt,
+    user: serializePublicUser(found),
+  });
+});
+
+app.post('/api/auth/logout', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.slice(7).trim();
+  if (token) userSessions.delete(hashToken(token));
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const user = usersStore.users.find((u) => u.id === req.authUserId);
+  if (!user) {
+    res.status(404).json({ error: 'Usuario no encontrado.' });
+    return;
+  }
+  res.json({ user: serializePublicUser(user) });
+});
+
+app.put('/api/auth/settings', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const user = usersStore.users.find((u) => u.id === req.authUserId);
+  if (!user) {
+    res.status(404).json({ error: 'Usuario no encontrado.' });
+    return;
+  }
+  const clean = sanitizeUserVisualSettings(req.body?.settings);
+  if (!clean) {
+    res.status(400).json({ error: 'Preferencias inválidas.' });
+    return;
+  }
+  user.settings = clean;
+  user.updatedAt = new Date().toISOString();
+  saveUsersStore();
+  res.json({ ok: true, settings: clean });
+});
+
+app.post('/api/auth/games', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const user = usersStore.users.find((u) => u.id === req.authUserId);
+  if (!user) {
+    res.status(404).json({ error: 'Usuario no encontrado.' });
+    return;
+  }
+  const body = req.body || {};
+  const id = sanitizeText(body.id || `g_${Date.now()}`, 64).replace(/[^a-zA-Z0-9_-]/g, '') || `g_${Date.now()}`;
+  const resultVal = ['1-0', '0-1', '1/2-1/2', '*'].includes(String(body.result))
+    ? (String(body.result) as LocalSavedGameRecord['result'])
+    : '*';
+  const modeVal = ['bot', 'local', 'analysis', 'multiplayer'].includes(String(body.mode))
+    ? (String(body.mode) as LocalSavedGameRecord['mode'])
+    : 'bot';
+
+  const record: LocalSavedGameRecord = {
+    id,
+    title: sanitizeText(body.title || 'Partida', 80) || 'Partida',
+    date: sanitizeText(body.date || new Date().toLocaleDateString('es-ES'), 32) || new Date().toLocaleDateString('es-ES'),
+    fen: sanitizeText(body.fen, 300),
+    initialFen: sanitizeText(body.initialFen, 300),
+    rows: Math.max(4, Math.min(12, Math.round(Number(body.rows) || 8))),
+    cols: Math.max(4, Math.min(12, Math.round(Number(body.cols) || 8))),
+    movesCount: Math.max(0, Math.min(1000, Math.round(Number(body.movesCount) || 0))),
+    result: resultVal,
+    pgn: typeof body.pgn === 'string' ? body.pgn.slice(0, 20000) : '',
+    mode: modeVal,
+    opponentName: sanitizeText(body.opponentName || '', 60),
+  };
+
+  if (record.fen.length < 5 || record.initialFen.length < 5) {
+    res.status(400).json({ error: 'Datos de partida incompletos.' });
+    return;
+  }
+
+  user.games = [record, ...user.games.filter((g) => g.id !== id)].slice(0, 40);
+  user.updatedAt = new Date().toISOString();
+  saveUsersStore();
+  res.json({ ok: true, games: user.games });
+});
+
+app.delete('/api/auth/games/:gameId', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const user = usersStore.users.find((u) => u.id === req.authUserId);
+  if (!user) {
+    res.status(404).json({ error: 'Usuario no encontrado.' });
+    return;
+  }
+  const safeId = sanitizeText(req.params.gameId, 64).replace(/[^a-zA-Z0-9_-]/g, '');
+  user.games = user.games.filter((g) => g.id !== safeId);
+  user.updatedAt = new Date().toISOString();
+  saveUsersStore();
+  res.json({ ok: true, games: user.games });
+});
+
+app.post('/api/auth/stats', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const user = usersStore.users.find((u) => u.id === req.authUserId);
+  if (!user) {
+    res.status(404).json({ error: 'Usuario no encontrado.' });
+    return;
+  }
+  const outcome = String(req.body?.outcome || '');
+  const isMultiplayer = Boolean(req.body?.isMultiplayer);
+  if (!['win', 'loss', 'draw'].includes(outcome)) {
+    res.status(400).json({ error: 'Resultado inválido.' });
+    return;
+  }
+  user.stats.gamesPlayed += 1;
+  if (outcome === 'win') user.stats.wins += 1;
+  else if (outcome === 'loss') user.stats.losses += 1;
+  else user.stats.draws += 1;
+  if (isMultiplayer) {
+    user.stats.multiplayerGames += 1;
+    if (outcome === 'win') user.stats.multiplayerWins += 1;
+  }
+  user.updatedAt = new Date().toISOString();
+  saveUsersStore();
+  res.json({ ok: true, stats: user.stats });
+});
+
 // ==================== HTTP + WEBSOCKET SERVER ====================
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });

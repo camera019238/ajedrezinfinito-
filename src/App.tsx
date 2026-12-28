@@ -78,6 +78,9 @@ import { MultiplayerView } from './components/MultiplayerView.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { VisualCustomizer } from './components/VisualCustomizer.tsx';
+import { LocalAuthProvider, useLocalAuth } from './auth/LocalAuthContext.tsx';
+import { FirebaseAccountButton } from './components/FirebaseAccountButton.tsx';
+import { FirebaseProvider, useFirebase } from './firebase/FirebaseContext.tsx';
 
 type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
@@ -121,6 +124,32 @@ function loadSavedGames(): SavedGame[] {
 }
 
 export default function App() {
+  return (
+    <LocalAuthProvider>
+      <FirebaseProvider>
+        <AppContent />
+      </FirebaseProvider>
+    </LocalAuthProvider>
+  );
+}
+
+function AppContent() {
+  const {
+    user,
+    profile,
+    cloudGames,
+    saveCloudSettings,
+    saveCloudGame,
+    deleteCloudGame,
+    recordMatchOutcome,
+  } = useFirebase();
+  const {
+    localUser,
+    saveLocalAccountSettings,
+    saveLocalAccountGame,
+    deleteLocalAccountGame,
+    recordLocalAccountOutcome,
+  } = useLocalAuth();
   const [settings, setSettings] = useState<VisualSettings>(loadSettings);
   const [activeTab, setActiveTab] = useState<AppTab>('play');
   const [customizeSubTab, setCustomizeSubTab] = useState<'editor' | 'visuals'>('editor');
@@ -162,14 +191,61 @@ export default function App() {
     evalText: string;
   } | null>(null);
 
-  // History archive
-  const [savedGames, setSavedGames] = useState<SavedGame[]>(loadSavedGames);
+  // History archive (local fallback + Firebase cloud + independent server account)
+  const [localSavedGames, setLocalSavedGames] = useState<SavedGame[]>(loadSavedGames);
+  const savedGames = useMemo<SavedGame[]>(() => {
+    const seen = new Set<string>();
+    const merged: SavedGame[] = [];
+    const pushGame = (g: SavedGame) => {
+      if (seen.has(g.id)) return;
+      seen.add(g.id);
+      merged.push(g);
+    };
+    if (user && cloudGames.length > 0) {
+      for (const cg of cloudGames) {
+        pushGame({
+          id: cg.id,
+          title: cg.title,
+          date: cg.date,
+          fen: cg.fen,
+          initialFen: cg.initialFen,
+          rows: cg.rows,
+          cols: cg.cols,
+          movesCount: cg.movesCount,
+          result: cg.result,
+          pgn: cg.pgn,
+        });
+      }
+    }
+    if (localUser && localUser.games.length > 0) {
+      for (const sg of localUser.games) {
+        pushGame({
+          id: sg.id,
+          title: sg.title,
+          date: sg.date,
+          fen: sg.fen,
+          initialFen: sg.initialFen,
+          rows: sg.rows,
+          cols: sg.cols,
+          movesCount: sg.movesCount,
+          result: sg.result,
+          pgn: sg.pgn,
+        });
+      }
+    }
+    for (const lg of localSavedGames) {
+      pushGame(lg);
+    }
+    return merged.slice(0, 40);
+  }, [user, cloudGames, localUser, localSavedGames]);
   const [toast, setToast] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState<string | null>(null);
   const [maxBoardDimension, setMaxBoardDimension] = useState(12);
   const [pendingMpSetup, setPendingMpSetup] = useState<{ fen: string; rows: number; cols: number } | null>(null);
   const [wsPackets, setWsPackets] = useState<WsPacketLog[]>([]);
   const wsPacketsRef = useRef<WsPacketLog[]>([]);
+  const hydratedProfileUidRef = useRef<string | null>(null);
+  const hydratedLocalUidRef = useRef<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -178,14 +254,51 @@ export default function App() {
     }, 2600);
   }, []);
 
-  // Persist visual settings
+  // Hydrate visual settings once per login from Firestore profile
+  useEffect(() => {
+    if (!profile) {
+      hydratedProfileUidRef.current = null;
+      return;
+    }
+    if (hydratedProfileUidRef.current !== profile.uid) {
+      hydratedProfileUidRef.current = profile.uid;
+      setSettings(profile.settings);
+    }
+  }, [profile]);
+
+  // Hydrate visual settings once per login from independent server account (when Firebase isn't overriding)
+  useEffect(() => {
+    if (!localUser) {
+      hydratedLocalUidRef.current = null;
+      return;
+    }
+    if (hydratedLocalUidRef.current !== localUser.id) {
+      hydratedLocalUidRef.current = localUser.id;
+      if (!profile && localUser.settings) {
+        setSettings(localUser.settings);
+      }
+    }
+  }, [localUser, profile]);
+
+  // Persist visual settings to localStorage & debounced cloud/server sync
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
     } catch {
       // ignore storage errors
     }
-  }, [settings]);
+    const serialized = JSON.stringify(settings);
+    const needCloud = Boolean(user && profile && serialized !== JSON.stringify(profile.settings));
+    const needLocalServer = Boolean(
+      localUser && (!localUser.settings || serialized !== JSON.stringify(localUser.settings)),
+    );
+    if (!needCloud && !needLocalServer) return;
+    const timer = setTimeout(() => {
+      if (needCloud) saveCloudSettings(settings).catch(() => {});
+      if (needLocalServer) saveLocalAccountSettings(settings).catch(() => {});
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [settings, user, profile, localUser, saveCloudSettings, saveLocalAccountSettings]);
 
   // Automatic Dark Mode sync with prefers-color-scheme
   useEffect(() => {
@@ -306,18 +419,21 @@ export default function App() {
   );
 
   const archiveCurrentGame = useCallback(
-    (st: GameState, initSt: GameState) => {
+    (st: GameState, initSt: GameState, trackOutcome = false) => {
       if (st.history.length < 2) return;
-      const result =
-        st.status === 'checkmate'
+      const result: '1-0' | '0-1' | '1/2-1/2' | '*' =
+        st.status === 'checkmate' || st.status === 'resigned' || st.status === 'timeout'
           ? st.winner === 'w'
             ? '1-0'
             : '0-1'
           : st.status.startsWith('draw') || st.status === 'stalemate'
             ? '1/2-1/2'
             : '*';
+      const entryId = `g_${Date.now()}`;
+      const botObj = playMode === 'bot' ? (BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[1]) : null;
+      const opponentName = botObj ? `Bot ${botObj.name} (${botObj.elo})` : 'Partida local';
       const entry: SavedGame = {
-        id: `${Date.now()}`,
+        id: entryId,
         title: `Partida ${st.cols}×${st.rows}`,
         date: new Date().toLocaleDateString('es-ES'),
         fen: stateToFen(st),
@@ -328,7 +444,7 @@ export default function App() {
         result,
         pgn: exportPgn(st),
       };
-      setSavedGames((prev) => {
+      setLocalSavedGames((prev) => {
         const next = [entry, ...prev].slice(0, 25);
         try {
           localStorage.setItem(STORAGE_GAMES_KEY, JSON.stringify(next));
@@ -337,8 +453,46 @@ export default function App() {
         }
         return next;
       });
+
+      if (user) {
+        saveCloudGame({
+          ...entry,
+          result,
+          mode: playMode,
+          opponentName,
+        }).catch(() => {});
+      }
+      if (localUser) {
+        saveLocalAccountGame({
+          ...entry,
+          result,
+          mode: playMode,
+          opponentName,
+        }).catch(() => {});
+      }
+
+      if (trackOutcome && playMode === 'bot' && result !== '*') {
+        const outcome: 'win' | 'loss' | 'draw' =
+          result === '1/2-1/2'
+            ? 'draw'
+            : (result === '1-0' && playerColor === 'w') || (result === '0-1' && playerColor === 'b')
+              ? 'win'
+              : 'loss';
+        if (user) recordMatchOutcome(outcome, false).catch(() => {});
+        if (localUser) recordLocalAccountOutcome(outcome, false).catch(() => {});
+      }
     },
-    [],
+    [
+      playMode,
+      botLevelId,
+      playerColor,
+      user,
+      localUser,
+      saveCloudGame,
+      saveLocalAccountGame,
+      recordMatchOutcome,
+      recordLocalAccountOutcome,
+    ],
   );
 
   const handleUserMove = useCallback(
@@ -372,7 +526,7 @@ export default function App() {
         result.state.status === 'stalemate' ||
         result.state.status.startsWith('draw')
       ) {
-        archiveCurrentGame(result.state, initialState);
+        archiveCurrentGame(result.state, initialState, true);
       }
     },
     [
@@ -425,7 +579,7 @@ export default function App() {
               res.state.status === 'stalemate' ||
               res.state.status.startsWith('draw')
             ) {
-              archiveCurrentGame(res.state, initialState);
+              archiveCurrentGame(res.state, initialState, true);
             }
           }
         }
@@ -632,7 +786,7 @@ export default function App() {
     setViewPly(next.history.length);
     setBotThinking(false);
     setAnalysisSnap(null);
-    archiveCurrentGame(next, initialState);
+    archiveCurrentGame(next, initialState, true);
     if (settings.soundEnabled) {
       soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
     }
@@ -871,6 +1025,7 @@ export default function App() {
 
           <div className="flex items-center gap-2 shrink-0">
             <PWAInstallButton />
+            <FirebaseAccountButton />
             <button
               onClick={() => {
                 startNewStandardGame(undefined, 'bot');
@@ -1480,30 +1635,62 @@ export default function App() {
 
                 {dockTab === 'saved' && savedGames.length > 0 && (
                   <div className="divide-y divide-black/8 dark:divide-white/8">
-                    {savedGames.slice(0, 10).map((g) => (
-                      <div key={g.id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
-                        <div className="min-w-0">
-                          <span className="font-medium">{g.title}</span>
-                          <span className="text-neutral-500 font-mono ml-1.5">
-                            {g.result} · {g.date} · {g.movesCount} jug.
-                          </span>
+                    {savedGames.slice(0, 12).map((g) => {
+                      const inCloud = Boolean(user && cloudGames.some((cg) => cg.id === g.id));
+                      const inLocalAcc = Boolean(localUser && localUser.games.some((lg) => lg.id === g.id));
+                      return (
+                        <div key={g.id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <span className="font-medium">{g.title}</span>
+                            {(inCloud || inLocalAcc) && (
+                              <span className="ml-1.5 text-[10px] text-emerald-700 dark:text-emerald-400 font-medium">
+                                {inCloud ? 'Firebase' : 'Servidor'}
+                              </span>
+                            )}
+                            <span className="text-neutral-500 font-mono ml-1.5">
+                              {g.result} · {g.date} · {g.movesCount} jug.
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              onClick={() => {
+                                try {
+                                  const parsed = parseFen(g.fen, g.rows, g.cols);
+                                  startNewStandardGame(parsed, 'analysis');
+                                  setActiveTab('analysis');
+                                } catch {
+                                  showToast('No se pudo cargar la posición.');
+                                }
+                              }}
+                              className="text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap"
+                            >
+                              Analizar
+                            </button>
+                            {(inCloud || inLocalAcc) && (
+                              <button
+                                onClick={() => {
+                                  if (inCloud) void deleteCloudGame(g.id);
+                                  if (inLocalAcc) void deleteLocalAccountGame(g.id);
+                                  setLocalSavedGames((prev) => {
+                                    const next = prev.filter((item) => item.id !== g.id);
+                                    try {
+                                      localStorage.setItem(STORAGE_GAMES_KEY, JSON.stringify(next));
+                                    } catch {
+                                      // ignore
+                                    }
+                                    return next;
+                                  });
+                                }}
+                                className="text-neutral-400 hover:text-red-600 dark:hover:text-red-400 whitespace-nowrap"
+                                title="Eliminar partida guardada"
+                              >
+                                Borrar
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <button
-                          onClick={() => {
-                            try {
-                              const parsed = parseFen(g.fen, g.rows, g.cols);
-                              startNewStandardGame(parsed, 'analysis');
-                              setActiveTab('analysis');
-                            } catch {
-                              showToast('No se pudo cargar la posición.');
-                            }
-                          }}
-                          className="text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0"
-                        >
-                          Analizar
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1614,7 +1801,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Multiplayer Tab */}
+        {/* Multiplayer Tab (Firebase Firestore Real-Time) */}
         {activeTab === 'multiplayer' && (
           <MultiplayerView
             settings={settings}
@@ -1624,16 +1811,12 @@ export default function App() {
               startNewStandardGame(st, 'analysis');
               setActiveTab('analysis');
             }}
-            onAnnouncement={(msg) => setAnnouncement(msg)}
             onWsPacket={(pkt) => {
               wsPacketsRef.current = [pkt, ...wsPacketsRef.current].slice(0, 60);
             }}
-            onRemoteConfig={(cfg) => {
-              if (typeof cfg.maxBoardDimension === 'number') setMaxBoardDimension(cfg.maxBoardDimension);
-              if (typeof cfg.announcement === 'string' && cfg.announcement) setAnnouncement(cfg.announcement);
-            }}
             adminToken={adminToken}
             secretPerks={adminPerks}
+            onToast={showToast}
           />
         )}
 

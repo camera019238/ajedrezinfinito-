@@ -1,23 +1,58 @@
 import {
+  addDoc,
+  collection,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  Clock,
   Copy,
   Flag,
   Handshake,
+  LogIn,
   LogOut,
+  Microscope,
   RotateCcw,
   Send,
+  Sparkles,
   Users,
   Wifi,
-  WifiOff,
-  Microscope,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnalysisEngine, formatEval } from '../chess/analysis.ts';
-import { getCapturedPieces, parseFen } from '../chess/engine.ts';
+import {
+  getCapturedPieces,
+  makeMove,
+  parseFen,
+  replaySanMoves,
+  stateToFen,
+} from '../chess/engine.ts';
 import { BOARD_PRESETS, generateChess960Fen } from '../chess/presets.ts';
 import { soundEngine } from '../chess/sounds.ts';
-import type { AdminSecretPerks, Color, Coord, GameState, PieceType, VisualSettings } from '../chess/types.ts';
+import type {
+  AdminSecretPerks,
+  Color,
+  Coord,
+  GameState,
+  GameStatus,
+  PieceType,
+  VisualSettings,
+} from '../chess/types.ts';
 import { TIME_CONTROLS } from '../chess/types.ts';
+import { useLocalAuth } from '../auth/LocalAuthContext.tsx';
+import { useFirebase } from '../firebase/FirebaseContext.tsx';
+import { OperationType, db, handleFirestoreError } from '../firebase/client.ts';
 import { ChessBoard } from './ChessBoard.tsx';
+import { WsMultiplayerPanel } from './WsMultiplayerPanel.tsx';
 
 export interface WsPacketLog {
   id: string;
@@ -27,49 +62,42 @@ export interface WsPacketLog {
   timestamp: number;
 }
 
-interface RoomSummary {
+interface FirestoreRoomDoc {
   id: string;
+  hostUid: string;
   name: string;
   isPublic: boolean;
   rows: number;
   cols: number;
-  timeInitialSec: number;
-  timeIncrementSec: number;
-  whiteName: string | null;
-  blackName: string | null;
-  spectatorCount: number;
-  status: string;
-  movesCount: number;
-  updatedAt: number;
-}
-
-interface RoomChatMsg {
-  id: string;
-  sender: string;
-  color: Color | 'spectator' | 'system';
-  text: string;
-  timestamp: number;
-}
-
-interface ActiveRoomPayload {
-  id: string;
-  name: string;
-  isPublic: boolean;
   initialFen: string;
-  rows: number;
-  cols: number;
+  fen: string;
+  pgn: string;
+  turn: Color;
+  status: GameStatus;
+  winner: '' | Color;
+  lastMoveSan: string;
+  lastFrom: string;
+  lastTo: string;
+  movesCount: number;
   timeInitialSec: number;
   timeIncrementSec: number;
   whiteTimeMs: number;
   blackTimeMs: number;
-  serverNow: number;
-  state: GameState;
-  fen: string;
-  whitePlayer: { clientId: string; name: string; color: Color } | null;
-  blackPlayer: { clientId: string; name: string; color: Color } | null;
-  spectatorCount: number;
-  chat: RoomChatMsg[];
-  drawOfferBy: Color | null;
+  whiteUid: string;
+  whiteName: string;
+  blackUid: string;
+  blackName: string;
+  drawOfferBy: '' | Color;
+  lastMoveAtMs: number;
+}
+
+interface RoomChatMsg {
+  id: string;
+  senderUid: string;
+  senderName: string;
+  role: Color | 'spectator' | 'system';
+  text: string;
+  rematchRoomId: string;
 }
 
 interface MultiplayerViewProps {
@@ -77,11 +105,10 @@ interface MultiplayerViewProps {
   pendingCustomSetup?: { fen: string; rows: number; cols: number } | null;
   onConsumeCustomSetup?: () => void;
   onSendToAnalysis: (state: GameState) => void;
-  onAnnouncement?: (msg: string) => void;
   onWsPacket?: (pkt: WsPacketLog) => void;
-  onRemoteConfig?: (cfg: Record<string, unknown>) => void;
   adminToken?: string | null;
   secretPerks?: AdminSecretPerks;
+  onToast?: (msg: string) => void;
 }
 
 function formatClock(ms: number): string {
@@ -91,23 +118,62 @@ function formatClock(ms: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function generateRoomCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  return out;
+}
+
+function formatMovesPgnBody(state: GameState): string {
+  const parts: string[] = [];
+  for (let i = 0; i < state.history.length; i += 2) {
+    const num = i / 2 + 1;
+    const w = state.history[i]?.san ?? '';
+    const b = state.history[i + 1]?.san ?? '';
+    parts.push(b ? `${num}. ${w} ${b}` : `${num}. ${w}`);
+  }
+  return parts.join(' ').slice(0, 19950);
+}
+
 export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
   settings,
   pendingCustomSetup,
   onConsumeCustomSetup,
   onSendToAnalysis,
-  onAnnouncement,
   onWsPacket,
-  onRemoteConfig,
   adminToken = null,
   secretPerks,
+  onToast,
 }) => {
-  const wsRef = useRef<WebSocket | null>(null);
+  const {
+    authReady,
+    user,
+    profile,
+    signingIn,
+    authError,
+    signInWithGoogle,
+    saveCloudGame,
+    recordMatchOutcome,
+  } = useFirebase();
+  const { localUser } = useLocalAuth();
+
+  const [mpBackend, setMpBackend] = useState<'firebase' | 'ws'>('firebase');
   const mpSecretEngineRef = useRef<AnalysisEngine>(new AnalysisEngine());
   const [mpSecretHint, setMpSecretHint] = useState<{ from: Coord; to: Coord; evalText: string } | null>(null);
-  const [connected, setConnected] = useState(false);
-  const [onlineCount, setOnlineCount] = useState(1);
-  const [lobbyRooms, setLobbyRooms] = useState<RoomSummary[]>([]);
+
+  useEffect(() => {
+    if (!user && localUser) {
+      setMpBackend('ws');
+    } else if (user && !localUser) {
+      setMpBackend('firebase');
+    }
+  }, [user, localUser]);
+
+  const [lobbyRooms, setLobbyRooms] = useState<FirestoreRoomDoc[]>([]);
+  const [myRooms, setMyRooms] = useState<FirestoreRoomDoc[]>([]);
   const [playerName, setPlayerName] = useState('Jugador');
   const [roomName, setRoomName] = useState('');
   const [joinCode, setJoinCode] = useState('');
@@ -119,15 +185,27 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
   const [preferColor, setPreferColor] = useState<'random' | 'w' | 'b'>('random');
   const [isPublic, setIsPublic] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
 
-  const [activeRoom, setActiveRoom] = useState<ActiveRoomPayload | null>(null);
-  const [myRole, setMyRole] = useState<Color | 'spectator'>('spectator');
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [activeRoom, setActiveRoom] = useState<FirestoreRoomDoc | null>(null);
+  const [roomMessages, setRoomMessages] = useState<RoomChatMsg[]>([]);
   const [chatText, setChatText] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [clockTick, setClockTick] = useState(0);
-  const roomRef = useRef<ActiveRoomPayload | null>(null);
-  const syncedAtRef = useRef<number>(Date.now());
+
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const prevMovesCountRef = useRef<number>(-1);
+  const prevStatusRef = useRef<GameStatus | null>(null);
+  const archivedRoomIdsRef = useRef<Set<string>>(new Set());
+
+  // Sync display name from Firebase profile
+  useEffect(() => {
+    const candidate = profile?.displayName || user?.displayName;
+    if (candidate && playerName === 'Jugador') {
+      setPlayerName(candidate.slice(0, 24));
+    }
+  }, [profile?.displayName, user?.displayName, playerName]);
 
   useEffect(() => {
     if (pendingCustomSetup) {
@@ -139,185 +217,252 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
     }
   }, [pendingCustomSetup, onConsumeCustomSetup]);
 
-  const sendWs = (payload: Record<string, unknown>) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      setErrorMsg('Sin conexión con el servidor en tiempo real.');
-      return;
-    }
-    try {
-      const raw = JSON.stringify(payload);
-      ws.send(raw);
+  const emitLog = useCallback(
+    (dir: 'in' | 'out', type: string, preview: string) => {
       onWsPacket?.({
         id: `${Date.now()}-${Math.random()}`,
-        dir: 'out',
-        type: String(payload.type || 'unknown'),
-        preview: raw.slice(0, 120),
+        dir,
+        type,
+        preview: preview.slice(0, 120),
         timestamp: Date.now(),
       });
-    } catch {
-      setErrorMsg('No se pudo enviar el mensaje. Reconectando…');
-    }
-  };
+    },
+    [onWsPacket],
+  );
 
+  // Subscribe to public rooms & user's own hosted rooms when in lobby
   useEffect(() => {
-    let closed = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let retryDelayMs = 1500;
+    if (!authReady || !user || activeRoomId) return;
 
-    const connect = () => {
-      if (closed) return;
-      let ws: WebSocket;
-      try {
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const url = `${proto}//${window.location.host}/ws`;
-        ws = new WebSocket(url);
-        wsRef.current = ws;
-      } catch {
-        setConnected(false);
-        reconnectTimer = setTimeout(connect, retryDelayMs);
-        retryDelayMs = Math.min(10000, retryDelayMs * 1.6);
-        return;
-      }
+    const publicQuery = query(collection(db, 'rooms'), where('isPublic', '==', true), limit(25));
+    const unsubPublic = onSnapshot(
+      publicQuery,
+      (snap) => {
+        const rows: FirestoreRoomDoc[] = snap.docs.map((d) => d.data() as FirestoreRoomDoc);
+        rows.sort((a, b) => (b.lastMoveAtMs || 0) - (a.lastMoveAtMs || 0));
+        setLobbyRooms(rows);
+        emitLog('in', 'firestore:lobby', `${rows.length} salas públicas`);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'rooms');
+      },
+    );
 
-      ws.onopen = () => {
-        retryDelayMs = 1500;
-        setConnected(true);
-        setErrorMsg(null);
-        try {
-          ws.send(JSON.stringify({ type: 'lobby:list' }));
-        } catch {
-          // ignore send errors on open race
-        }
-      };
+    const mineQuery = query(collection(db, 'rooms'), where('hostUid', '==', user.uid), limit(12));
+    const unsubMine = onSnapshot(
+      mineQuery,
+      (snap) => {
+        const rows: FirestoreRoomDoc[] = snap.docs.map((d) => d.data() as FirestoreRoomDoc);
+        rows.sort((a, b) => (b.lastMoveAtMs || 0) - (a.lastMoveAtMs || 0));
+        setMyRooms(rows);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, 'rooms');
+      },
+    );
 
-      ws.onerror = () => {
-        setConnected(false);
-      };
+    return () => {
+      unsubPublic();
+      unsubMine();
+    };
+  }, [authReady, user, activeRoomId, emitLog]);
 
-      ws.onmessage = (ev) => {
-        let data: Record<string, unknown>;
-        try {
-          data = JSON.parse(String(ev.data));
-        } catch {
+  // Subscribe to active room document
+  useEffect(() => {
+    if (!authReady || !user || !activeRoomId) return;
+    prevMovesCountRef.current = -1;
+    prevStatusRef.current = null;
+
+    const roomPath = `rooms/${activeRoomId}`;
+    const unsubRoom = onSnapshot(
+      doc(db, 'rooms', activeRoomId),
+      (snap) => {
+        if (!snap.exists()) {
+          setActiveRoom(null);
+          setActiveRoomId(null);
+          setErrorMsg('La sala ya no existe o fue cerrada.');
           return;
         }
-        const type = String(data.type || '');
-        onWsPacket?.({
-          id: `${Date.now()}-${Math.random()}`,
-          dir: 'in',
-          type,
-          preview: String(ev.data).slice(0, 120),
-          timestamp: Date.now(),
-        });
+        const data = snap.data() as FirestoreRoomDoc;
+        setActiveRoom(data);
+        emitLog('in', 'firestore:room', `${data.id} · jug.${data.movesCount} · ${data.status}`);
 
-        try {
-          if (type === 'connected') {
-            if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
-            if (data.config && typeof data.config === 'object') {
-              onRemoteConfig?.(data.config as Record<string, unknown>);
+        // Audio cues for incoming moves/endings
+        if (prevMovesCountRef.current >= 0 && data.movesCount > prevMovesCountRef.current) {
+          if (settings.soundEnabled) {
+            if (
+              data.status === 'checkmate' ||
+              data.status === 'stalemate' ||
+              data.status.startsWith('draw')
+            ) {
+              soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+            } else if (data.status === 'check') {
+              soundEngine.play('check', settings.soundPack, settings.soundVolume);
+            } else if (data.lastMoveSan.includes('O-O')) {
+              soundEngine.play('castle', settings.soundPack, settings.soundVolume);
+            } else if (data.lastMoveSan.includes('x')) {
+              soundEngine.play('capture', settings.soundPack, settings.soundVolume);
+            } else {
+              soundEngine.play('move', settings.soundPack, settings.soundVolume);
             }
-          } else if (type === 'lobby:update') {
-            setLobbyRooms(Array.isArray(data.rooms) ? (data.rooms as RoomSummary[]) : []);
-            if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
-          } else if (type === 'room:joined') {
-            const room = data.room as ActiveRoomPayload;
-            if (!room?.state?.board) return;
-            setMyRole(data.role as Color | 'spectator');
-            setActiveRoom(room);
-            roomRef.current = room;
-            syncedAtRef.current = Date.now();
-            setErrorMsg(null);
-            if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
-          } else if (type === 'room:state' || type === 'room:rematched') {
-            const room = data.room as ActiveRoomPayload;
-            if (!room?.state?.board) return;
-            setActiveRoom(room);
-            roomRef.current = room;
-            syncedAtRef.current = Date.now();
-            if (type === 'room:rematched' && room.whitePlayer && room.blackPlayer) {
-              if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
-            }
-          } else if (type === 'room:move_applied') {
-            const room = data.room as ActiveRoomPayload;
-            if (!room?.state?.board) return;
-            setActiveRoom(room);
-            roomRef.current = room;
-            syncedAtRef.current = Date.now();
-            const history = Array.isArray(room.state.history) ? room.state.history : [];
-            const last = history[history.length - 1];
-            if (settings.soundEnabled && last) {
-              if (room.state.status === 'checkmate' || room.state.status === 'stalemate' || room.state.status.startsWith('draw')) {
-                soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
-              } else if (room.state.status === 'check') {
-                soundEngine.play('check', settings.soundPack, settings.soundVolume);
-              } else if (last.move.isCastling) {
-                soundEngine.play('castle', settings.soundPack, settings.soundVolume);
-              } else if (last.move.captured) {
-                soundEngine.play('capture', settings.soundPack, settings.soundVolume);
-              } else {
-                soundEngine.play('move', settings.soundPack, settings.soundVolume);
-              }
-            }
-          } else if (type === 'room:chat_msg') {
-            const msg = data.message as RoomChatMsg;
-            if (!msg) return;
-            setActiveRoom((prev) => (prev ? { ...prev, chat: [...prev.chat, msg] } : null));
-            if (settings.soundEnabled && msg.color !== 'system') {
-              soundEngine.play('notify', settings.soundPack, settings.soundVolume * 0.5);
-            }
-          } else if (type === 'room:closed') {
-            setActiveRoom(null);
-            roomRef.current = null;
-            setErrorMsg(String(data.reason || 'Sala cerrada.'));
-          } else if (type === 'system:announcement') {
-            onAnnouncement?.(String(data.message || ''));
-          } else if (type === 'config:update') {
-            if (data.config && typeof data.config === 'object') {
-              onRemoteConfig?.(data.config as Record<string, unknown>);
-            }
-          } else if (type === 'error') {
-            setErrorMsg(String(data.message || 'Error del servidor.'));
           }
-        } catch {
-          // Ignore malformed event payloads safely
+        } else if (
+          prevStatusRef.current &&
+          prevStatusRef.current !== data.status &&
+          data.status !== 'playing' &&
+          data.status !== 'check'
+        ) {
+          if (settings.soundEnabled) {
+            soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+          }
         }
-      };
 
-      ws.onclose = () => {
-        setConnected(false);
-        if (!closed) {
-          reconnectTimer = setTimeout(connect, retryDelayMs);
-          retryDelayMs = Math.min(10000, retryDelayMs * 1.6);
-        }
-      };
-    };
+        prevMovesCountRef.current = data.movesCount;
+        prevStatusRef.current = data.status;
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, roomPath);
+      },
+    );
 
-    connect();
-    return () => {
-      closed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      try {
-        wsRef.current?.close();
-      } catch {
-        // ignore
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    return () => unsubRoom();
+  }, [
+    authReady,
+    user,
+    activeRoomId,
+    emitLog,
+    settings.soundEnabled,
+    settings.soundPack,
+    settings.soundVolume,
+  ]);
 
-  // Local smooth clock ticker (synced from server timestamps)
+  // Subscribe to room chat messages (when allowed by Master Gate)
+  const canAccessRoomChat = Boolean(
+    activeRoom &&
+      user &&
+      (activeRoom.isPublic ||
+        activeRoom.hostUid === user.uid ||
+        activeRoom.whiteUid === user.uid ||
+        activeRoom.blackUid === user.uid),
+  );
+
   useEffect(() => {
-    if (!activeRoom || activeRoom.timeInitialSec <= 0) return;
-    if (activeRoom.state.status !== 'playing' && activeRoom.state.status !== 'check') return;
-    if (!activeRoom.whitePlayer || !activeRoom.blackPlayer || activeRoom.state.history.length === 0) return;
-    const id = setInterval(() => setClockTick((t) => t + 1), 250);
-    return () => clearInterval(id);
-  }, [activeRoom]);
+    if (!authReady || !user || !activeRoomId || !canAccessRoomChat) {
+      setRoomMessages([]);
+      return;
+    }
+    const msgPath = `rooms/${activeRoomId}/messages`;
+    const q = query(collection(db, 'rooms', activeRoomId, 'messages'), orderBy('createdAt', 'asc'), limit(80));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list: RoomChatMsg[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            senderUid: String(data.senderUid || ''),
+            senderName: String(data.senderName || 'Jugador'),
+            role: (['w', 'b', 'spectator', 'system'].includes(String(data.role))
+              ? String(data.role)
+              : 'spectator') as RoomChatMsg['role'],
+            text: String(data.text || ''),
+            rematchRoomId: String(data.rematchRoomId || ''),
+          };
+        });
+        setRoomMessages(list);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, msgPath);
+      },
+    );
+    return () => unsub();
+  }, [authReady, user, activeRoomId, canAccessRoomChat]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeRoom?.chat.length]);
+  }, [roomMessages.length]);
+
+  // Reconstruct full GameState from room's initialFen + pgn
+  const reconstructedState = useMemo<GameState | null>(() => {
+    if (!activeRoom) return null;
+    try {
+      const res = replaySanMoves(
+        activeRoom.initialFen,
+        activeRoom.rows,
+        activeRoom.cols,
+        activeRoom.pgn,
+        activeRoom.status,
+        activeRoom.winner ? (activeRoom.winner as Color) : null,
+      );
+      return res.finalState;
+    } catch {
+      return parseFen(activeRoom.fen, activeRoom.rows, activeRoom.cols);
+    }
+  }, [activeRoom]);
+
+  const myRole: Color | 'spectator' = useMemo(() => {
+    if (!activeRoom || !user) return 'spectator';
+    if (activeRoom.whiteUid === user.uid) return 'w';
+    if (activeRoom.blackUid === user.uid) return 'b';
+    return 'spectator';
+  }, [activeRoom, user]);
+
+  // Auto-save finished multiplayer game to cloud archive & update user stats once
+  useEffect(() => {
+    if (!activeRoom || !reconstructedState || !user || myRole === 'spectator') return;
+    const finished =
+      activeRoom.status !== 'playing' && activeRoom.status !== 'check';
+    if (!finished || activeRoom.movesCount < 1) return;
+    if (archivedRoomIdsRef.current.has(activeRoom.id)) return;
+    archivedRoomIdsRef.current.add(activeRoom.id);
+
+    const result: '1-0' | '0-1' | '1/2-1/2' | '*' =
+      activeRoom.winner === 'w'
+        ? '1-0'
+        : activeRoom.winner === 'b'
+          ? '0-1'
+          : activeRoom.status === 'stalemate' || activeRoom.status.startsWith('draw')
+            ? '1/2-1/2'
+            : '*';
+
+    const opponentName =
+      myRole === 'w' ? activeRoom.blackName || 'Rival' : activeRoom.whiteName || 'Rival';
+
+    const pgn = `[Event "${activeRoom.name}"]\n[White "${activeRoom.whiteName || 'Blancas'}"]\n[Black "${activeRoom.blackName || 'Negras'}"]\n[BoardSize "${activeRoom.cols}x${activeRoom.rows}"]\n[FEN "${activeRoom.initialFen}"]\n[Result "${result}"]\n\n${activeRoom.pgn} ${result}`.trim();
+
+    saveCloudGame({
+      id: `mp_${activeRoom.id}`,
+      title: `En vivo · ${activeRoom.name}`.slice(0, 80),
+      date: new Date().toLocaleDateString('es-ES'),
+      fen: activeRoom.fen,
+      initialFen: activeRoom.initialFen,
+      rows: activeRoom.rows,
+      cols: activeRoom.cols,
+      movesCount: activeRoom.movesCount,
+      result,
+      pgn,
+      mode: 'multiplayer',
+      opponentName,
+    }).catch(() => {});
+
+    const outcome: 'win' | 'loss' | 'draw' =
+      activeRoom.winner === myRole
+        ? 'win'
+        : activeRoom.winner === ''
+          ? 'draw'
+          : 'loss';
+
+    recordMatchOutcome(outcome, true).catch(() => {});
+  }, [activeRoom, reconstructedState, user, myRole, saveCloudGame, recordMatchOutcome]);
+
+  // Smooth local clock ticker
+  useEffect(() => {
+    if (!activeRoom || activeRoom.timeInitialSec <= 0) return;
+    if (activeRoom.status !== 'playing' && activeRoom.status !== 'check') return;
+    if (!activeRoom.whiteUid || !activeRoom.blackUid || activeRoom.movesCount === 0) return;
+    const id = setInterval(() => setClockTick((t) => t + 1), 250);
+    return () => clearInterval(id);
+  }, [activeRoom]);
 
   const displayedClocks = useMemo(() => {
     if (!activeRoom) return { w: 0, b: 0 };
@@ -326,84 +471,30 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
     let b = activeRoom.blackTimeMs;
     const running =
       activeRoom.timeInitialSec > 0 &&
-      activeRoom.whitePlayer &&
-      activeRoom.blackPlayer &&
-      activeRoom.state.history.length > 0 &&
-      (activeRoom.state.status === 'playing' || activeRoom.state.status === 'check');
+      Boolean(activeRoom.whiteUid) &&
+      Boolean(activeRoom.blackUid) &&
+      activeRoom.movesCount > 0 &&
+      (activeRoom.status === 'playing' || activeRoom.status === 'check');
     if (running) {
-      const elapsed = Date.now() - syncedAtRef.current;
-      if (activeRoom.state.turn === 'w') w = Math.max(0, w - elapsed);
+      const elapsed = Math.max(0, Date.now() - (activeRoom.lastMoveAtMs || Date.now()));
+      if (activeRoom.turn === 'w') w = Math.max(0, w - elapsed);
       else b = Math.max(0, b - elapsed);
     }
     return { w, b };
   }, [activeRoom, clockTick]);
 
-  const handleCreateRoom = () => {
-    const tc = TIME_CONTROLS.find((t) => t.id === selectedTimeId) ?? TIME_CONTROLS[5];
-    let fen = '';
-    let rows = 8;
-    let cols = 8;
-
-    if (selectedPresetId === 'custom_editor' && customFen) {
-      fen = customFen;
-      rows = customRows;
-      cols = customCols;
-    } else if (selectedPresetId === 'fischer960') {
-      fen = generateChess960Fen();
-    } else {
-      const p = BOARD_PRESETS.find((x) => x.id === selectedPresetId) ?? BOARD_PRESETS[0];
-      fen = p.fen;
-      rows = p.rows;
-      cols = p.cols;
-    }
-
-    sendWs({
-      type: 'room:create',
-      playerName: playerName.trim() || 'Jugador',
-      roomName: roomName.trim() || `Sala ${selectedPresetId === 'custom_editor' ? `${cols}×${rows}` : ''}`.trim(),
-      isPublic,
-      rows,
-      cols,
-      fen,
-      timeInitialSec: tc.initialSeconds,
-      timeIncrementSec: tc.incrementSeconds,
-      preferColor,
-    });
-  };
-
-  const handleJoinRoom = (code: string, spectator = false) => {
-    const clean = code.trim().toUpperCase();
-    if (!clean) return;
-    sendWs({
-      type: 'room:join',
-      roomId: clean,
-      playerName: playerName.trim() || 'Invitado',
-      spectator,
-    });
-  };
-
-  const handleMove = (from: Coord, to: Coord, promotion?: PieceType) => {
-    sendWs({ type: 'room:move', from, to, promotion });
-  };
-
-  const handleSendChat = (e: React.FormEvent) => {
-    e.preventDefault();
-    const t = chatText.trim();
-    if (!t) return;
-    sendWs({ type: 'room:chat', text: t });
-    setChatText('');
-  };
-
+  // Secret admin guide bot (only when authenticated admin enables it)
   useEffect(() => {
     const active =
       Boolean(adminToken) &&
       Boolean(secretPerks && (secretPerks.secretGuideEnabled || secretPerks.subtleEvalCorner)) &&
       activeRoom !== null &&
+      reconstructedState !== null &&
       myRole !== 'spectator' &&
-      (activeRoom.state.status === 'playing' || activeRoom.state.status === 'check') &&
-      activeRoom.state.turn === myRole;
+      (activeRoom.status === 'playing' || activeRoom.status === 'check') &&
+      activeRoom.turn === myRole;
 
-    if (!active || !activeRoom || !secretPerks) {
+    if (!active || !reconstructedState || !secretPerks) {
       mpSecretEngineRef.current.abort();
       setMpSecretHint(null);
       return;
@@ -413,14 +504,13 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
     const depth = secretPerks.hintDepth === 'fast' ? 1 : secretPerks.hintDepth === 'strong' ? 3 : 2;
     const maxNodes = secretPerks.hintDepth === 'fast' ? 2800 : secretPerks.hintDepth === 'strong' ? 18000 : 7500;
     const maxMs = secretPerks.hintDepth === 'fast' ? 30 : secretPerks.hintDepth === 'strong' ? 160 : 70;
-    const snapshot = activeRoom.state;
 
     const timer = setTimeout(() => {
       if (cancelled) return;
       try {
         const eng = mpSecretEngineRef.current;
         eng.startSession();
-        const res = eng.analyzeDepth(snapshot, depth, 1, maxNodes, maxMs);
+        const res = eng.analyzeDepth(reconstructedState, depth, 1, maxNodes, maxMs);
         if (cancelled) return;
         if (res.bestMove) {
           setMpSecretHint({
@@ -441,30 +531,467 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
       mpSecretEngineRef.current.abort();
       clearTimeout(timer);
     };
-  }, [
-    adminToken,
-    secretPerks,
-    activeRoom?.fen,
-    activeRoom?.state.status,
-    activeRoom?.state.turn,
-    myRole,
-  ]);
+  }, [adminToken, secretPerks, activeRoom, reconstructedState, myRole]);
 
-  if (activeRoom) {
+  const handleCreateRoom = async (opts?: {
+    overrideForceColor?: Color;
+    overrideRoomName?: string;
+    overridePreset?: { fen: string; rows: number; cols: number; timeInitialSec: number; timeIncrementSec: number; isPublic: boolean };
+  }): Promise<string | null> => {
+    if (!user) return null;
+    setBusyAction(true);
+    setErrorMsg(null);
+    try {
+      const tc = TIME_CONTROLS.find((t) => t.id === selectedTimeId) ?? TIME_CONTROLS[5];
+      let fen = '';
+      let rows = 8;
+      let cols = 8;
+      let timeInitialSec = tc.initialSeconds;
+      let timeIncrementSec = tc.incrementSeconds;
+      let roomIsPublic = isPublic;
+
+      if (opts?.overridePreset) {
+        fen = opts.overridePreset.fen;
+        rows = opts.overridePreset.rows;
+        cols = opts.overridePreset.cols;
+        timeInitialSec = opts.overridePreset.timeInitialSec;
+        timeIncrementSec = opts.overridePreset.timeIncrementSec;
+        roomIsPublic = opts.overridePreset.isPublic;
+      } else if (selectedPresetId === 'custom_editor' && customFen) {
+        fen = customFen;
+        rows = customRows;
+        cols = customCols;
+      } else if (selectedPresetId === 'fischer960') {
+        fen = generateChess960Fen();
+      } else {
+        const p = BOARD_PRESETS.find((x) => x.id === selectedPresetId) ?? BOARD_PRESETS[0];
+        fen = p.fen;
+        rows = p.rows;
+        cols = p.cols;
+      }
+
+      const parsedInit = parseFen(fen, rows, cols);
+      const cleanName = (
+        opts?.overrideRoomName ||
+        roomName.trim() ||
+        `Sala ${cols}×${rows}`
+      ).slice(0, 48);
+      const safePlayer = (playerName.trim() || user.displayName || 'Jugador').slice(0, 40);
+      const seatColor: Color =
+        opts?.overrideForceColor ||
+        (preferColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : preferColor);
+
+      const code = generateRoomCode();
+      const docPayload: FirestoreRoomDoc = {
+        id: code,
+        hostUid: user.uid,
+        name: cleanName,
+        isPublic: roomIsPublic,
+        rows,
+        cols,
+        initialFen: fen.slice(0, 300),
+        fen: stateToFen(parsedInit).slice(0, 300),
+        pgn: '',
+        turn: parsedInit.turn,
+        status: 'playing',
+        winner: '',
+        lastMoveSan: '',
+        lastFrom: '',
+        lastTo: '',
+        movesCount: 0,
+        timeInitialSec,
+        timeIncrementSec,
+        whiteTimeMs: timeInitialSec * 1000,
+        blackTimeMs: timeInitialSec * 1000,
+        whiteUid: seatColor === 'w' ? user.uid : '',
+        whiteName: seatColor === 'w' ? safePlayer : '',
+        blackUid: seatColor === 'b' ? user.uid : '',
+        blackName: seatColor === 'b' ? safePlayer : '',
+        drawOfferBy: '',
+        lastMoveAtMs: Date.now(),
+      };
+
+      const path = `rooms/${code}`;
+      try {
+        await setDoc(doc(db, 'rooms', code), {
+          ...docPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        emitLog('out', 'firestore:create_room', `${code} (${cleanName})`);
+        setActiveRoomId(code);
+        if (settings.soundEnabled) {
+          soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
+        }
+        return code;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    } finally {
+      setBusyAction(false);
+    }
+    return null;
+  };
+
+  const handleJoinRoom = async (codeRaw: string, spectatorOnly = false) => {
+    if (!user) return;
+    const cleanCode = codeRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!cleanCode) return;
+    setBusyAction(true);
+    setErrorMsg(null);
+    const path = `rooms/${cleanCode}`;
+    try {
+      const safePlayer = (playerName.trim() || user.displayName || 'Invitado').slice(0, 40);
+      let joined = false;
+
+      if (spectatorOnly) {
+        const snap = await getDoc(doc(db, 'rooms', cleanCode));
+        if (!snap.exists()) {
+          setErrorMsg(`No existe ninguna sala con código ${cleanCode}.`);
+          return;
+        }
+        joined = true;
+      } else {
+        await runTransaction(db, async (tx) => {
+          const ref = doc(db, 'rooms', cleanCode);
+          const snap = await tx.get(ref);
+          if (!snap.exists()) {
+            throw new Error('ROOM_NOT_FOUND');
+          }
+          const data = snap.data() as FirestoreRoomDoc;
+          const isAlreadySeated = data.whiteUid === user.uid || data.blackUid === user.uid;
+          const isActive = data.status === 'playing' || data.status === 'check';
+          if (!isAlreadySeated && isActive) {
+            if (!data.whiteUid) {
+              tx.update(ref, {
+                whiteUid: user.uid,
+                whiteName: safePlayer,
+                updatedAt: serverTimestamp(),
+              });
+            } else if (!data.blackUid) {
+              tx.update(ref, {
+                blackUid: user.uid,
+                blackName: safePlayer,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+          joined = true;
+        });
+      }
+
+      if (joined) {
+        emitLog('out', 'firestore:join_room', cleanCode);
+        setActiveRoomId(cleanCode);
+        if (settings.soundEnabled) {
+          soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message === 'ROOM_NOT_FOUND') {
+        setErrorMsg(`No existe ninguna sala con código ${cleanCode}.`);
+      } else {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleMove = async (from: Coord, to: Coord, promotion?: PieceType) => {
+    if (!activeRoom || !reconstructedState || !user || myRole === 'spectator') return;
+    if (activeRoom.turn !== myRole) return;
+    if (activeRoom.status !== 'playing' && activeRoom.status !== 'check') return;
+
+    const result = makeMove(reconstructedState, from, to, promotion);
+    if (!result) return;
+
+    const nowMs = Date.now();
+    let whiteTimeMs = activeRoom.whiteTimeMs;
+    let blackTimeMs = activeRoom.blackTimeMs;
+
+    if (activeRoom.timeInitialSec > 0 && activeRoom.movesCount > 0) {
+      const elapsed = Math.max(0, nowMs - (activeRoom.lastMoveAtMs || nowMs));
+      const incMs = activeRoom.timeIncrementSec * 1000;
+      if (myRole === 'w') {
+        whiteTimeMs = Math.max(0, whiteTimeMs - elapsed);
+        if (whiteTimeMs > 0 && result.state.status !== 'checkmate') whiteTimeMs += incMs;
+      } else {
+        blackTimeMs = Math.max(0, blackTimeMs - elapsed);
+        if (blackTimeMs > 0 && result.state.status !== 'checkmate') blackTimeMs += incMs;
+      }
+    }
+
+    const nextStatus = result.state.status;
+    const nextWinner: '' | Color = result.state.winner ?? '';
+    const pgnBody = formatMovesPgnBody(result.state);
+    const san = (result.move.san || '').slice(0, 20);
+    const path = `rooms/${activeRoom.id}`;
+
+    try {
+      await updateDoc(doc(db, 'rooms', activeRoom.id), {
+        fen: stateToFen(result.state).slice(0, 300),
+        pgn: pgnBody,
+        turn: result.state.turn,
+        status: nextStatus,
+        winner: nextWinner,
+        lastMoveSan: san,
+        lastFrom: `${from.r},${from.c}`,
+        lastTo: `${to.r},${to.c}`,
+        movesCount: result.state.history.length,
+        whiteTimeMs,
+        blackTimeMs,
+        drawOfferBy: '',
+        lastMoveAtMs: nowMs,
+        updatedAt: serverTimestamp(),
+      });
+      emitLog('out', 'firestore:move', `${activeRoom.id} · ${san}`);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleOfferDraw = async () => {
+    if (!activeRoom || myRole === 'spectator') return;
+    const path = `rooms/${activeRoom.id}`;
+    try {
+      await updateDoc(doc(db, 'rooms', activeRoom.id), {
+        drawOfferBy: myRole,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleRespondDraw = async (accept: boolean) => {
+    if (!activeRoom || myRole === 'spectator') return;
+    const path = `rooms/${activeRoom.id}`;
+    try {
+      if (accept) {
+        await updateDoc(doc(db, 'rooms', activeRoom.id), {
+          status: 'draw_agreed',
+          winner: '',
+          drawOfferBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(doc(db, 'rooms', activeRoom.id), {
+          drawOfferBy: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleResign = async () => {
+    if (!activeRoom || myRole === 'spectator') return;
+    const path = `rooms/${activeRoom.id}`;
+    try {
+      await updateDoc(doc(db, 'rooms', activeRoom.id), {
+        status: 'resigned',
+        winner: myRole === 'w' ? 'b' : 'w',
+        drawOfferBy: '',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleClaimTimeout = async () => {
+    if (!activeRoom || myRole === 'spectator' || activeRoom.timeInitialSec <= 0) return;
+    const oppRole: Color = myRole === 'w' ? 'b' : 'w';
+    if (activeRoom.turn !== oppRole || displayedClocks[oppRole] > 0) return;
+    const path = `rooms/${activeRoom.id}`;
+    try {
+      await updateDoc(doc(db, 'rooms', activeRoom.id), {
+        status: 'timeout',
+        winner: myRole,
+        drawOfferBy: '',
+        whiteTimeMs: oppRole === 'w' ? 0 : activeRoom.whiteTimeMs,
+        blackTimeMs: oppRole === 'b' ? 0 : activeRoom.blackTimeMs,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleRematch = async () => {
+    if (!activeRoom || !user || myRole === 'spectator') return;
+    const prevRoomId = activeRoom.id;
+    const nextCode = await handleCreateRoom({
+      overrideForceColor: myRole === 'w' ? 'b' : 'w',
+      overrideRoomName: `Revancha · ${activeRoom.name}`.slice(0, 48),
+      overridePreset: {
+        fen: activeRoom.initialFen,
+        rows: activeRoom.rows,
+        cols: activeRoom.cols,
+        timeInitialSec: activeRoom.timeInitialSec,
+        timeIncrementSec: activeRoom.timeIncrementSec,
+        isPublic: activeRoom.isPublic,
+      },
+    });
+    if (nextCode) {
+      const msgPath = `rooms/${prevRoomId}/messages`;
+      try {
+        await addDoc(collection(db, 'rooms', prevRoomId, 'messages'), {
+          senderUid: user.uid,
+          senderName: (playerName.trim() || user.displayName || 'Jugador').slice(0, 40),
+          role: 'system',
+          text: `Revancha creada (${nextCode}). ¡Pulsa para unirte!`,
+          rematchRoomId: nextCode,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, msgPath);
+      }
+      onToast?.(`Sala de revancha creada: ${nextCode}`);
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeRoom || !user) return;
+    const clean = chatText.trim().slice(0, 300);
+    if (!clean) return;
+    setChatText('');
+    const msgPath = `rooms/${activeRoom.id}/messages`;
+    try {
+      await addDoc(collection(db, 'rooms', activeRoom.id, 'messages'), {
+        senderUid: user.uid,
+        senderName: (playerName.trim() || user.displayName || 'Jugador').slice(0, 40),
+        role: myRole,
+        text: clean,
+        rematchRoomId: '',
+        createdAt: serverTimestamp(),
+      });
+      emitLog('out', 'firestore:chat', clean);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, msgPath);
+    }
+  };
+
+  const backendSwitcher = (
+    <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/5 dark:bg-white/5 text-xs">
+      <button
+        type="button"
+        onClick={() => setMpBackend('firebase')}
+        className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+          mpBackend === 'firebase'
+            ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+            : 'text-neutral-500'
+        }`}
+      >
+        Firebase
+      </button>
+      <button
+        type="button"
+        onClick={() => setMpBackend('ws')}
+        className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+          mpBackend === 'ws'
+            ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+            : 'text-neutral-500'
+        }`}
+      >
+        Servidor propio
+      </button>
+    </div>
+  );
+
+  if (mpBackend === 'ws') {
+    return (
+      <WsMultiplayerPanel
+        settings={settings}
+        pendingCustomSetup={pendingCustomSetup}
+        onConsumeCustomSetup={onConsumeCustomSetup}
+        onSendToAnalysis={onSendToAnalysis}
+        onWsPacket={onWsPacket}
+        adminToken={adminToken}
+        secretPerks={secretPerks}
+        headerRightExtra={backendSwitcher}
+      />
+    );
+  }
+
+  // Sign-In Gate for Firebase Multiplayer
+  if (!authReady) {
+    return (
+      <div className="py-12 text-center text-sm text-neutral-500">
+        Conectando con Firebase…
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="max-w-lg mx-auto py-8 space-y-4">
+        <div className="flex justify-center">{backendSwitcher}</div>
+        <div className="bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-6 space-y-4 text-center">
+          <div className="w-11 h-11 rounded-xl bg-emerald-700/12 text-emerald-700 dark:text-emerald-400 flex items-center justify-center mx-auto">
+            <Users className="w-5 h-5" />
+          </div>
+          <div className="space-y-1.5">
+            <h2 className="text-xl font-semibold tracking-tight">Multijugador con Firebase</h2>
+            <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
+              Inicia sesión con Google para usar salas en Firestore entre dispositivos, o cambia a «Servidor propio» para jugar por WebSocket sin Firebase.
+            </p>
+          </div>
+          {authError && (
+            <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 px-3 py-2 rounded-lg">
+              {authError}
+            </div>
+          )}
+          <div className="space-y-2">
+            <button
+              onClick={() => void signInWithGoogle()}
+              disabled={signingIn}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <LogIn className="w-4 h-4" />
+              {signingIn ? 'Abriendo Google…' : 'Iniciar sesión con Google'}
+            </button>
+            <button
+              onClick={() => setMpBackend('ws')}
+              className="w-full min-h-[38px] px-4 py-2 rounded-lg border border-black/15 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-medium"
+            >
+              Jugar sin Firebase (Servidor propio WebSocket)
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (activeRoom && reconstructedState) {
     const flipped = myRole === 'b';
-    const isGameOver = activeRoom.state.status !== 'playing' && activeRoom.state.status !== 'check';
-    const captured = getCapturedPieces(activeRoom.state);
+    const isGameOver = activeRoom.status !== 'playing' && activeRoom.status !== 'check';
+    const captured = getCapturedPieces(reconstructedState);
     const opponentRole: Color = flipped ? 'w' : 'b';
     const selfRole: Color = flipped ? 'b' : 'w';
-    const topPlayer = opponentRole === 'w' ? activeRoom.whitePlayer : activeRoom.blackPlayer;
-    const bottomPlayer = selfRole === 'w' ? activeRoom.whitePlayer : activeRoom.blackPlayer;
+    const topName = opponentRole === 'w' ? activeRoom.whiteName : activeRoom.blackName;
+    const bottomName = selfRole === 'w' ? activeRoom.whiteName : activeRoom.blackName;
     const topClock = opponentRole === 'w' ? displayedClocks.w : displayedClocks.b;
     const bottomClock = selfRole === 'w' ? displayedClocks.w : displayedClocks.b;
+    const canClaimTimeout =
+      !isGameOver &&
+      myRole !== 'spectator' &&
+      activeRoom.timeInitialSec > 0 &&
+      activeRoom.movesCount > 0 &&
+      activeRoom.turn === opponentRole &&
+      topClock <= 0;
+
+    const latestRematchMsg = [...roomMessages]
+      .reverse()
+      .find((m) => m.rematchRoomId && m.rematchRoomId !== activeRoom.id);
 
     const statusLabel = (() => {
-      switch (activeRoom.state.status) {
+      switch (activeRoom.status) {
         case 'checkmate':
-          return `Jaque mate · Ganan ${activeRoom.state.winner === 'w' ? 'Blancas' : 'Negras'}`;
+          return `Jaque mate · Ganan ${activeRoom.winner === 'w' ? 'Blancas' : 'Negras'}`;
         case 'stalemate':
           return 'Tablas por ahogado';
         case 'draw_agreed':
@@ -476,13 +1003,13 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
         case 'draw_insufficient':
           return 'Tablas (material insuficiente)';
         case 'resigned':
-          return `Abandono · Ganan ${activeRoom.state.winner === 'w' ? 'Blancas' : 'Negras'}`;
+          return `Abandono · Ganan ${activeRoom.winner === 'w' ? 'Blancas' : 'Negras'}`;
         case 'timeout':
-          return `Tiempo agotado · Ganan ${activeRoom.state.winner === 'w' ? 'Blancas' : 'Negras'}`;
+          return `Tiempo agotado · Ganan ${activeRoom.winner === 'w' ? 'Blancas' : 'Negras'}`;
         case 'check':
-          return `Jaque · Turno de ${activeRoom.state.turn === 'w' ? 'Blancas' : 'Negras'}`;
+          return `Jaque · Turno de ${activeRoom.turn === 'w' ? 'Blancas' : 'Negras'}`;
         default:
-          return `Turno de ${activeRoom.state.turn === 'w' ? 'Blancas' : 'Negras'}`;
+          return `Turno de ${activeRoom.turn === 'w' ? 'Blancas' : 'Negras'}`;
       }
     })();
 
@@ -515,14 +1042,14 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
                 {myRole === 'spectator'
                   ? 'Modo espectador'
                   : `Juegas con ${myRole === 'w' ? 'Blancas' : 'Negras'}`}{' '}
-                · {activeRoom.spectatorCount} espect.
+                · {activeRoom.isPublic ? 'Sala pública' : 'Sala privada'}
               </p>
             </div>
             <button
               onClick={() => {
-                sendWs({ type: 'room:leave' });
+                setActiveRoomId(null);
                 setActiveRoom(null);
-                roomRef.current = null;
+                setRoomMessages([]);
               }}
               className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
             >
@@ -533,7 +1060,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           {/* Opponent Bar */}
           <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10">
             <div className="text-sm font-medium">
-              {topPlayer ? topPlayer.name : 'Esperando oponente…'}
+              {topName || 'Esperando oponente…'}
               <span className="ml-2 text-xs text-neutral-500">
                 {opponentRole === 'w' ? 'Blancas' : 'Negras'}
               </span>
@@ -541,7 +1068,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
             {activeRoom.timeInitialSec > 0 && (
               <div
                 className={`font-mono text-base font-semibold tabular-nums px-2.5 py-0.5 rounded ${
-                  activeRoom.state.turn === opponentRole && !isGameOver
+                  activeRoom.turn === opponentRole && !isGameOver
                     ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
                     : 'text-neutral-600 dark:text-neutral-400'
                 }`}
@@ -554,12 +1081,12 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           {/* Board */}
           <div className="max-w-[580px] w-full mx-auto">
             <ChessBoard
-              state={activeRoom.state}
+              state={reconstructedState}
               settings={{ ...settings, showEvalBar: false, showBestMoveArrow: false }}
               flipped={flipped}
-              interactive={myRole !== 'spectator' && !isGameOver}
+              interactive={myRole !== 'spectator' && !isGameOver && activeRoom.turn === myRole}
               allowedColor={myRole === 'spectator' ? 'none' : myRole}
-              onMove={handleMove}
+              onMove={(from, to, promo) => void handleMove(from, to, promo)}
               secretHint={
                 adminToken && secretPerks?.secretGuideEnabled && mpSecretHint
                   ? {
@@ -581,7 +1108,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           {/* Self Bar */}
           <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10">
             <div className="text-sm font-medium">
-              {bottomPlayer ? bottomPlayer.name : 'Asiento libre'}
+              {bottomName || 'Asiento libre'}
               <span className="ml-2 text-xs text-neutral-500">
                 {selfRole === 'w' ? 'Blancas' : 'Negras'}
                 {captured.advantage !== 0 &&
@@ -596,7 +1123,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
             {activeRoom.timeInitialSec > 0 && (
               <div
                 className={`font-mono text-base font-semibold tabular-nums px-2.5 py-0.5 rounded ${
-                  activeRoom.state.turn === selfRole && !isGameOver
+                  activeRoom.turn === selfRole && !isGameOver
                     ? 'bg-neutral-900 text-white dark:bg-white dark:text-neutral-900'
                     : 'text-neutral-600 dark:text-neutral-400'
                 }`}
@@ -619,19 +1146,32 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
             </div>
           )}
 
+          {/* Rematch banner if opponent created a rematch room */}
+          {latestRematchMsg && (
+            <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-600/30 flex items-center justify-between gap-2 text-xs">
+              <span>Nueva sala de revancha: <strong className="font-mono">{latestRematchMsg.rematchRoomId}</strong></span>
+              <button
+                onClick={() => void handleJoinRoom(latestRematchMsg.rematchRoomId)}
+                className="px-3 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white font-medium shrink-0"
+              >
+                Unirse
+              </button>
+            </div>
+          )}
+
           {/* Draw Offer Response */}
           {activeRoom.drawOfferBy && myRole !== 'spectator' && activeRoom.drawOfferBy !== myRole && (
             <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-2 text-xs">
               <span>Tu oponente ofrece tablas</span>
               <div className="flex gap-1.5">
                 <button
-                  onClick={() => sendWs({ type: 'room:respond_draw', accept: true })}
+                  onClick={() => void handleRespondDraw(true)}
                   className="px-2.5 py-1 rounded bg-emerald-700 text-white font-medium"
                 >
                   Aceptar
                 </button>
                 <button
-                  onClick={() => sendWs({ type: 'room:respond_draw', accept: false })}
+                  onClick={() => void handleRespondDraw(false)}
                   className="px-2.5 py-1 rounded border border-black/15 dark:border-white/15"
                 >
                   Rechazar
@@ -645,30 +1185,41 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
             {!isGameOver && myRole !== 'spectator' && (
               <>
                 <button
-                  onClick={() => sendWs({ type: 'room:offer_draw' })}
-                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
+                  onClick={() => void handleOfferDraw()}
+                  disabled={activeRoom.drawOfferBy === myRole}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 disabled:opacity-45 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
                 >
-                  <Handshake className="w-3.5 h-3.5" /> Tablas
+                  <Handshake className="w-3.5 h-3.5" />
+                  {activeRoom.drawOfferBy === myRole ? 'Tablas ofrecidas' : 'Tablas'}
                 </button>
                 <button
-                  onClick={() => sendWs({ type: 'room:resign' })}
+                  onClick={() => void handleResign()}
                   className="min-h-[38px] px-3 py-1.5 rounded-lg border border-red-500/30 text-red-700 dark:text-red-300 text-xs font-medium flex items-center gap-1.5 hover:bg-red-500/10"
                 >
                   <Flag className="w-3.5 h-3.5" /> Rendirse
                 </button>
+                {canClaimTimeout && (
+                  <button
+                    onClick={() => void handleClaimTimeout()}
+                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium flex items-center gap-1.5"
+                  >
+                    <Clock className="w-3.5 h-3.5" /> Reclamar tiempo
+                  </button>
+                )}
               </>
             )}
             {isGameOver && myRole !== 'spectator' && (
               <button
-                onClick={() => sendWs({ type: 'room:rematch' })}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium flex items-center gap-1.5"
+                onClick={() => void handleRematch()}
+                disabled={busyAction}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-1.5"
               >
                 <RotateCcw className="w-3.5 h-3.5" /> Revancha
               </button>
             )}
             {(isGameOver || (Boolean(adminToken) && Boolean(secretPerks?.unlockLiveAnalysis))) && (
               <button
-                onClick={() => onSendToAnalysis(parseFen(activeRoom.fen, activeRoom.rows, activeRoom.cols))}
+                onClick={() => onSendToAnalysis(reconstructedState)}
                 className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
               >
                 <Microscope className="w-3.5 h-3.5" /> Analizar
@@ -678,15 +1229,15 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
 
           {/* Move list */}
           <div className="max-h-36 overflow-y-auto border border-black/8 dark:border-white/8 rounded-lg p-2 font-mono text-xs tabular-nums">
-            {activeRoom.state.history.length === 0 ? (
+            {reconstructedState.history.length === 0 ? (
               <span className="text-neutral-400">Sin jugadas todavía.</span>
             ) : (
               <div className="grid grid-cols-3 gap-y-1">
-                {Array.from({ length: Math.ceil(activeRoom.state.history.length / 2) }, (_, i) => (
+                {Array.from({ length: Math.ceil(reconstructedState.history.length / 2) }, (_, i) => (
                   <React.Fragment key={i}>
                     <span className="text-neutral-400">{i + 1}.</span>
-                    <span>{activeRoom.state.history[i * 2]?.san}</span>
-                    <span>{activeRoom.state.history[i * 2 + 1]?.san ?? ''}</span>
+                    <span>{reconstructedState.history[i * 2]?.san}</span>
+                    <span>{reconstructedState.history[i * 2 + 1]?.san ?? ''}</span>
                   </React.Fragment>
                 ))}
               </div>
@@ -696,35 +1247,54 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           {/* Chat */}
           <div className="space-y-2">
             <h4 className="text-xs font-semibold text-neutral-600 dark:text-neutral-400">
-              Chat en vivo
+              Chat en vivo (Firestore)
             </h4>
             <div className="h-44 overflow-y-auto border border-black/8 dark:border-white/8 rounded-lg p-2.5 space-y-1.5 text-xs">
-              {activeRoom.chat.map((m) => (
-                <div key={m.id} className={m.color === 'system' ? 'text-neutral-500 italic' : ''}>
-                  {m.color !== 'system' && (
-                    <span className="font-semibold mr-1.5">{m.sender}:</span>
-                  )}
-                  <span>{m.text}</span>
-                </div>
-              ))}
+              {!canAccessRoomChat ? (
+                <p className="text-neutral-400 italic">
+                  Chat privado restringido a los jugadores de la sala.
+                </p>
+              ) : roomMessages.length === 0 ? (
+                <p className="text-neutral-400 italic">Sin mensajes aún.</p>
+              ) : (
+                roomMessages.map((m) => (
+                  <div key={m.id} className={m.role === 'system' ? 'text-emerald-700 dark:text-emerald-400 font-medium' : ''}>
+                    {m.role !== 'system' && (
+                      <span className="font-semibold mr-1.5">{m.senderName}:</span>
+                    )}
+                    <span>{m.text}</span>
+                    {m.rematchRoomId && (
+                      <button
+                        onClick={() => void handleJoinRoom(m.rematchRoomId)}
+                        className="ml-2 underline font-mono text-emerald-700 dark:text-emerald-400"
+                      >
+                        Ir a {m.rematchRoomId}
+                      </button>
+                    )}
+                  </div>
+                ))
+              )}
               <div ref={chatEndRef} />
             </div>
-            <form onSubmit={handleSendChat} className="flex gap-1.5">
-              <input
-                type="text"
-                value={chatText}
-                onChange={(e) => setChatText(e.target.value)}
-                placeholder="Escribe un mensaje..."
-                className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border border-black/15 dark:border-white/15 bg-transparent focus:outline-none focus:ring-2 focus:ring-emerald-600/40"
-              />
-              <button
-                type="submit"
-                className="min-w-[40px] min-h-[38px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white flex items-center justify-center"
-                aria-label="Enviar mensaje"
-              >
-                <Send className="w-3.5 h-3.5" />
-              </button>
-            </form>
+            {canAccessRoomChat && (
+              <form onSubmit={(e) => void handleSendChat(e)} className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={chatText}
+                  onChange={(e) => setChatText(e.target.value)}
+                  maxLength={300}
+                  placeholder="Escribe un mensaje..."
+                  className="flex-1 min-w-0 px-3 py-2 text-xs rounded-lg border border-black/15 dark:border-white/15 bg-transparent focus:outline-none focus:ring-2 focus:ring-emerald-600/40"
+                />
+                <button
+                  type="submit"
+                  className="min-w-[40px] min-h-[38px] px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white flex items-center justify-center"
+                  aria-label="Enviar mensaje"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            )}
           </div>
         </div>
       </div>
@@ -736,21 +1306,17 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
       {/* Header status */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-xl font-semibold tracking-tight">Multijugador en tiempo real</h2>
+          <h2 className="text-xl font-semibold tracking-tight">Multijugador con Firebase</h2>
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
-            Partidas sincronizadas por WebSocket con validación autoritativa en el servidor
+            Partidas sincronizadas en tiempo real entre dispositivos mediante Cloud Firestore
           </p>
         </div>
-        <div className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400">
-          {connected ? (
+        <div className="flex flex-wrap items-center gap-3">
+          {backendSwitcher}
+          <div className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400">
             <Wifi className="w-4 h-4 text-emerald-600" />
-          ) : (
-            <WifiOff className="w-4 h-4 text-red-500" />
-          )}
-          <span>{connected ? 'Conectado' : 'Reconectando…'}</span>
-          <span aria-hidden="true">·</span>
-          <Users className="w-3.5 h-3.5" />
-          <span className="tabular-nums">{onlineCount} en línea</span>
+            <span>Conectado · {user.displayName || user.email}</span>
+          </div>
         </div>
       </div>
 
@@ -860,11 +1426,12 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           </div>
 
           <button
-            onClick={handleCreateRoom}
-            disabled={!connected}
-            className="w-full min-h-[44px] py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium transition-colors"
+            onClick={() => void handleCreateRoom()}
+            disabled={busyAction}
+            className="w-full min-h-[44px] py-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium transition-colors flex items-center justify-center gap-2"
           >
-            Crear y entrar en la sala
+            <Sparkles className="w-4 h-4" />
+            {busyAction ? 'Creando sala…' : 'Crear y entrar en la sala'}
           </button>
         </div>
 
@@ -881,23 +1448,46 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
               className="flex-1 min-w-0 px-3 py-2 text-sm font-mono uppercase rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
             />
             <button
-              onClick={() => handleJoinRoom(joinCode)}
-              disabled={!connected || !joinCode.trim()}
+              onClick={() => void handleJoinRoom(joinCode)}
+              disabled={busyAction || !joinCode.trim()}
               className="min-h-[42px] px-4 rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 text-xs font-medium disabled:opacity-40 whitespace-nowrap"
             >
               Unirse
             </button>
           </div>
 
+          {myRooms.length > 0 && (
+            <div className="pt-2 border-t border-black/8 dark:border-white/8 space-y-1.5">
+              <h4 className="text-xs font-semibold text-neutral-500">Tus salas recientes</h4>
+              <div className="divide-y divide-black/8 dark:divide-white/8 max-h-36 overflow-y-auto">
+                {myRooms.slice(0, 5).map((r) => (
+                  <div key={r.id} className="py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">
+                        {r.name} <span className="font-mono text-neutral-500">({r.id})</span>
+                      </div>
+                      <div className="text-[11px] text-neutral-500 tabular-nums">
+                        {r.isPublic ? 'Pública' : 'Privada'} · {r.movesCount} jug. · {r.status}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => void handleJoinRoom(r.id)}
+                      className="min-h-[30px] px-2.5 rounded-md border border-black/15 dark:border-white/15 hover:bg-emerald-700 hover:text-white text-xs font-medium shrink-0"
+                    >
+                      Entrar
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="pt-2 border-t border-black/8 dark:border-white/8 space-y-2">
             <div className="flex items-center justify-between">
               <h4 className="text-sm font-semibold">Salas públicas abiertas</h4>
-              <button
-                onClick={() => sendWs({ type: 'lobby:list' })}
-                className="text-xs text-emerald-700 dark:text-emerald-400 hover:underline"
-              >
-                Actualizar
-              </button>
+              <span className="text-[11px] text-neutral-500 tabular-nums">
+                {lobbyRooms.length} disponibles
+              </span>
             </div>
             {lobbyRooms.length === 0 ? (
               <p className="text-xs text-neutral-500 py-6 text-center">
@@ -906,7 +1496,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
             ) : (
               <div className="divide-y divide-black/8 dark:divide-white/8 max-h-64 overflow-y-auto">
                 {lobbyRooms.map((r) => {
-                  const hasSeat = !r.whiteName || !r.blackName;
+                  const hasSeat = !r.whiteUid || !r.blackUid;
                   return (
                     <div key={r.id} className="py-2.5 flex items-center justify-between gap-3">
                       <div className="min-w-0">
@@ -923,7 +1513,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
                         </div>
                       </div>
                       <button
-                        onClick={() => handleJoinRoom(r.id, !hasSeat)}
+                        onClick={() => void handleJoinRoom(r.id, !hasSeat)}
                         className="min-h-[34px] px-3 rounded-md border border-black/15 dark:border-white/15 hover:bg-emerald-700 hover:text-white hover:border-emerald-700 text-xs font-medium transition-colors whitespace-nowrap shrink-0"
                       >
                         {hasSeat ? 'Jugar' : 'Ver'}

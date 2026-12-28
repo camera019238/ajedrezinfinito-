@@ -1,0 +1,441 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado del jugador, preferencias visuales sincronizadas y estadísticas acumuladas.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "UID de Firebase Auth del propietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nombre visible del jugador",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Correo electrónico de la cuenta Google (PII estrictamente privada)",
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "URL del avatar de Google",
+          "maxLength": 500
+        },
+        "settings": {
+          "type": "object",
+          "description": "Configuración visual y de sonido del tablero"
+        },
+        "stats": {
+          "type": "object",
+          "description": "Contadores de partidas jugadas, victorias, tablas y derrotas"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación del perfil (request.time)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de última actualización (request.time)"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "photoURL",
+        "settings",
+        "stats",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SavedGameDoc": {
+      "title": "SavedGameDoc",
+      "description": "Partida de ajedrez guardada en la nube bajo el archivo privado del usuario.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID del usuario propietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Título descriptivo de la partida",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "date": {
+          "type": "string",
+          "description": "Fecha legible de la partida",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "fen": {
+          "type": "string",
+          "description": "Posición FEN final o actual",
+          "minLength": 5,
+          "maxLength": 300
+        },
+        "initialFen": {
+          "type": "string",
+          "description": "Posición FEN inicial",
+          "minLength": 5,
+          "maxLength": 300
+        },
+        "rows": {
+          "type": "integer",
+          "description": "Número de filas del tablero (4 a 12)"
+        },
+        "cols": {
+          "type": "integer",
+          "description": "Número de columnas del tablero (4 a 12)"
+        },
+        "movesCount": {
+          "type": "integer",
+          "description": "Número total de semijugadas (plies)"
+        },
+        "result": {
+          "type": "string",
+          "description": "Resultado oficial PGN",
+          "enum": ["1-0", "0-1", "1/2-1/2", "*"]
+        },
+        "pgn": {
+          "type": "string",
+          "description": "Notación PGN completa de la partida",
+          "maxLength": 20000
+        },
+        "mode": {
+          "type": "string",
+          "description": "Modo de juego origen",
+          "enum": ["bot", "local", "analysis", "multiplayer"]
+        },
+        "opponentName": {
+          "type": "string",
+          "description": "Nombre del rival o nivel del motor",
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Fecha de creación en servidor (request.time)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Última actualización en servidor (request.time)"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "date",
+        "fen",
+        "initialFen",
+        "rows",
+        "cols",
+        "movesCount",
+        "result",
+        "pgn",
+        "mode",
+        "opponentName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MultiplayerRoom": {
+      "title": "MultiplayerRoom",
+      "description": "Sala multijugador en tiempo real sincronizada mediante Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Código único alfanumérico de la sala",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]{4,16}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "UID del creador de la sala (inmutable)",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Nombre visible de la sala",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Indica si la sala aparece en el vestíbulo público"
+        },
+        "rows": {
+          "type": "integer",
+          "description": "Filas del tablero (4 a 12)"
+        },
+        "cols": {
+          "type": "integer",
+          "description": "Columnas del tablero (4 a 12)"
+        },
+        "initialFen": {
+          "type": "string",
+          "description": "FEN inicial de la sala",
+          "minLength": 5,
+          "maxLength": 300
+        },
+        "fen": {
+          "type": "string",
+          "description": "FEN actual tras la última jugada",
+          "minLength": 5,
+          "maxLength": 300
+        },
+        "pgn": {
+          "type": "string",
+          "description": "PGN de jugadas sincronizadas",
+          "maxLength": 20000
+        },
+        "turn": {
+          "type": "string",
+          "description": "Color al que le toca mover",
+          "enum": ["w", "b"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Estado actual de la partida",
+          "enum": [
+            "playing",
+            "check",
+            "checkmate",
+            "stalemate",
+            "draw_50",
+            "draw_repetition",
+            "draw_insufficient",
+            "draw_agreed",
+            "resigned",
+            "timeout"
+          ]
+        },
+        "winner": {
+          "type": "string",
+          "description": "Ganador o vacío si sigue en juego o fue tablas",
+          "enum": ["w", "b", ""]
+        },
+        "lastMoveSan": {
+          "type": "string",
+          "description": "Última jugada en notación SAN",
+          "maxLength": 20
+        },
+        "lastFrom": {
+          "type": "string",
+          "description": "Coordenada origen r,c",
+          "maxLength": 10
+        },
+        "lastTo": {
+          "type": "string",
+          "description": "Coordenada destino r,c",
+          "maxLength": 10
+        },
+        "movesCount": {
+          "type": "integer",
+          "description": "Número total de semijugadas"
+        },
+        "timeInitialSec": {
+          "type": "integer",
+          "description": "Tiempo inicial del reloj en segundos"
+        },
+        "timeIncrementSec": {
+          "type": "integer",
+          "description": "Incremento por jugada en segundos"
+        },
+        "whiteTimeMs": {
+          "type": "integer",
+          "description": "Milisegundos restantes para Blancas"
+        },
+        "blackTimeMs": {
+          "type": "integer",
+          "description": "Milisegundos restantes para Negras"
+        },
+        "whiteUid": {
+          "type": "string",
+          "description": "UID del jugador con Blancas o vacío si libre",
+          "maxLength": 128
+        },
+        "whiteName": {
+          "type": "string",
+          "description": "Nombre del jugador con Blancas",
+          "maxLength": 40
+        },
+        "blackUid": {
+          "type": "string",
+          "description": "UID del jugador con Negras o vacío si libre",
+          "maxLength": 128
+        },
+        "blackName": {
+          "type": "string",
+          "description": "Nombre del jugador con Negras",
+          "maxLength": 40
+        },
+        "drawOfferBy": {
+          "type": "string",
+          "description": "Color que ofrece tablas o vacío",
+          "enum": ["w", "b", ""]
+        },
+        "lastMoveAtMs": {
+          "type": "integer",
+          "description": "Marca temporal en ms para sincronización de reloj"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de creación (request.time)"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca de última actualización (request.time)"
+        }
+      },
+      "required": [
+        "id",
+        "hostUid",
+        "name",
+        "isPublic",
+        "rows",
+        "cols",
+        "initialFen",
+        "fen",
+        "pgn",
+        "turn",
+        "status",
+        "winner",
+        "lastMoveSan",
+        "lastFrom",
+        "lastTo",
+        "movesCount",
+        "timeInitialSec",
+        "timeIncrementSec",
+        "whiteTimeMs",
+        "blackTimeMs",
+        "whiteUid",
+        "whiteName",
+        "blackUid",
+        "blackName",
+        "drawOfferBy",
+        "lastMoveAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomMessage": {
+      "title": "RoomMessage",
+      "description": "Mensaje de chat o aviso de revancha dentro de una sala multijugador.",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "description": "UID del emisor autenticado",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Nombre del emisor",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "role": {
+          "type": "string",
+          "description": "Rol del emisor en la sala",
+          "enum": ["w", "b", "spectator", "system"]
+        },
+        "text": {
+          "type": "string",
+          "description": "Contenido del mensaje",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "rematchRoomId": {
+          "type": "string",
+          "description": "Código opcional de nueva sala de revancha",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Fecha de envío (request.time)"
+        }
+      },
+      "required": [
+        "senderUid",
+        "senderName",
+        "role",
+        "text",
+        "rematchRoomId",
+        "createdAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Registro de administrador autorizado.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "UID del administrador",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "description": "Rol asignado",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Fecha de alta"
+        }
+      },
+      "required": ["uid", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfil privado del jugador, preferencias y estadísticas."
+    },
+    "/users/{userId}/games/{gameId}": {
+      "schema": { "$ref": "#/entities/SavedGameDoc" },
+      "description": "Archivo privado de partidas guardadas del usuario."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/MultiplayerRoom" },
+      "description": "Salas multijugador en tiempo real."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/RoomMessage" },
+      "description": "Chat y enlaces de revancha dentro de una sala."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Lista de administradores."
+    }
+  }
+}
