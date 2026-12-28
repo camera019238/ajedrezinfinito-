@@ -21,10 +21,36 @@ const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const STORE_PATH = path.resolve(DATA_DIR, 'admin-store.enc');
 
-// Derive AES-256-GCM key from ENCRYPTION_KEY env var (or ephemeral CSPRNG fallback in memory)
-const EPHEMERAL_ENCRYPTION_SECRET = crypto.randomBytes(32).toString('hex');
+// Derive AES-256-GCM key from ENCRYPTION_KEY env var (or persisted local CSPRNG key in .data/.master.key)
+const MASTER_KEY_PATH = path.resolve(DATA_DIR, '.master.key');
+let cachedLocalSecret: string | null = null;
+
+function getOrCreateLocalSecret(): string {
+  if (cachedLocalSecret) return cachedLocalSecret;
+  try {
+    if (fs.existsSync(MASTER_KEY_PATH)) {
+      const existing = fs.readFileSync(MASTER_KEY_PATH, 'utf8').trim();
+      if (existing.length >= 32) {
+        cachedLocalSecret = existing;
+        return existing;
+      }
+    }
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(MASTER_KEY_PATH, generated, { mode: 0o600 });
+    cachedLocalSecret = generated;
+    return generated;
+  } catch {
+    const ephemeral = crypto.randomBytes(32).toString('hex');
+    cachedLocalSecret = ephemeral;
+    return ephemeral;
+  }
+}
+
 function getEncryptionKey(): Buffer {
-  const secret = (process.env.ENCRYPTION_KEY || '').trim() || EPHEMERAL_ENCRYPTION_SECRET;
+  const secret = (process.env.ENCRYPTION_KEY || '').trim() || getOrCreateLocalSecret();
   return crypto.scryptSync(secret, 'ajedrez-infinito-kdf-salt-v1', 32);
 }
 
