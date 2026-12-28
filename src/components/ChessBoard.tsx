@@ -590,7 +590,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent) => {
     if (draggingFrom) {
-      // Direct GPU transform via ref + rAF: zero React re-renders per pixel!
       pendingDragPointRef.current = { x: e.clientX, y: e.clientY };
       if (dragRafRef.current === null) {
         dragRafRef.current = requestAnimationFrame(() => {
@@ -598,7 +597,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           const pt = pendingDragPointRef.current;
           const ghost = dragGhostRef.current;
           if (pt && ghost) {
-            ghost.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0) translate(-50%, -50%) scale(1.12)`;
+            ghost.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0) translate(-50%, -50%) scale(1.15)`;
           }
           if (pt) {
             const nextHover = clientToCoord(pt.x, pt.y);
