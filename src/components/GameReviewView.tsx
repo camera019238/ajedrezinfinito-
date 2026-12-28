@@ -583,7 +583,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
           </div>
         </div>
       ) : (
-        <>
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-1.5 lg:gap-6 overflow-hidden">
+          {/* LEFT / TOP COLUMN: Board + Playback */}
+          <div className="flex-1 min-h-0 min-w-0 flex flex-col gap-1.5 lg:gap-2.5">
           {/* TOP ZONE: Auto-Fitting ChessBoard */}
           <BoardFitFrame
             rows={displayedState.rows}
@@ -697,11 +699,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               </button>
             </div>
           </div>
+          </div>
 
-          {/* BOTTOM ZONE: Fixed-Height Analyzed Review Dock (Zero Page Scroll) */}
-          <section className="shrink-0 h-[38%] sm:h-[36%] min-h-[180px] max-h-[280px] max-w-4xl w-full mx-auto bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex flex-col overflow-hidden">
+          {/* BOTTOM (Mobile) / RIGHT SIDEBAR (Desktop) Review Panel */}
+          <section className="shrink-0 h-[38%] sm:h-[36%] min-h-[180px] max-h-[280px] max-w-4xl w-full mx-auto lg:h-full lg:max-h-none lg:w-[420px] xl:w-[460px] lg:mx-0 bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex flex-col overflow-hidden">
             {/* Tab Bar */}
-            <div className="shrink-0 flex items-center justify-between gap-2 px-2 py-1 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
+            <div className="shrink-0 flex items-center justify-between gap-2 px-2 lg:px-3 py-1 lg:py-2 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
               <div className="flex items-center gap-0.5 overflow-x-auto">
                 {(
                   [
@@ -736,12 +739,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
             </div>
 
             {/* Active Tab Body (Internal Scroll Only) */}
-            <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5">
+            <div className="flex-1 min-h-0 overflow-y-auto px-3 lg:px-4 py-2.5 lg:py-3.5">
               {dockTab === 'coach' && (
                 <>
                   {activeDetail ? (
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 h-full items-start">
-                      <div className="md:col-span-7 space-y-1.5 min-w-0">
+                    <div className="grid grid-cols-1 md:grid-cols-12 lg:grid-cols-1 gap-3 lg:gap-4 h-full lg:h-auto items-start">
+                      <div className="md:col-span-7 lg:col-span-1 space-y-1.5 lg:space-y-2 min-w-0">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="font-mono text-sm sm:text-base font-semibold tabular-nums">
@@ -776,7 +779,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                         )}
                       </div>
 
-                      <div className="md:col-span-5 space-y-1.5 min-w-0">
+                      <div className="md:col-span-5 lg:col-span-1 space-y-1.5 lg:space-y-2 min-w-0 lg:pt-3 lg:border-t lg:border-black/8 lg:dark:border-white/8">
                         <div className="flex flex-wrap items-center gap-1.5">
                           {activeDetail.bestMoveSan && activeDetail.bestMoveSan !== activeDetail.san && (
                             <button
@@ -1060,7 +1063,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                       )}
                     </div>
                   )}
-                  <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-1 text-[11px] font-mono tabular-nums content-start">
+                  <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-2 gap-1 lg:gap-1.5 text-[11px] lg:text-xs font-mono tabular-nums content-start">
                     {filteredMoveRows.length === 0 ? (
                       <p className="col-span-full text-xs text-neutral-500 py-4 text-center">
                         Sin jugadas para este filtro.
@@ -1174,8 +1177,8 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                       Ejecuta la revisión para ver precisión, fases y distribución de jugadas.
                     </p>
                   ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
-                      <div className="md:col-span-7 space-y-1">
+                    <div className="grid grid-cols-1 md:grid-cols-12 lg:grid-cols-1 gap-4 items-start">
+                      <div className="md:col-span-7 lg:col-span-1 space-y-1 lg:space-y-1.5">
                         {CLASSIFICATION_ORDER.map((c) => {
                           const meta = CLASSIFICATION_META[c];
                           const wc = report.counts.w[c];
@@ -1218,7 +1221,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                         })}
                       </div>
 
-                      <div className="md:col-span-5 space-y-2 text-[11px]">
+                      <div className="md:col-span-5 lg:col-span-1 space-y-2 text-[11px] lg:text-xs lg:pt-3 lg:border-t lg:border-black/8 lg:dark:border-white/8">
                         <div className="grid grid-cols-2 gap-2">
                           <div className="p-2 rounded bg-black/3 dark:bg-white/4">
                             <div className="text-[10px] text-neutral-500">Blancas · ACPL {report.whiteAcpl}</div>
@@ -1255,7 +1258,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
               )}
             </div>
           </section>
-        </>
+        </div>
       )}
 
       {/* PGN Import Modal Overlay (does not shift layout or trigger page scroll) */}

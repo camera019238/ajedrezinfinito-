@@ -899,14 +899,16 @@ export default function App() {
 
       {/* Main Content */}
       <main
-        className={`flex-1 w-full max-w-6xl mx-auto ${
+        className={`flex-1 w-full max-w-6xl lg:max-w-[1440px] mx-auto ${
           isLockedViewport
-            ? 'min-h-0 flex flex-col overflow-hidden px-2 sm:px-4 pt-2 pb-2'
+            ? 'min-h-0 flex flex-col overflow-hidden px-2 sm:px-4 lg:px-6 pt-2 lg:pt-3 pb-2 lg:pb-4'
             : 'px-3 sm:px-6 pt-4 pb-24 md:pb-8'
         }`}
       >
         {isPlayOrAnalysis && (
-          <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2 lg:gap-6 overflow-hidden">
+            {/* LEFT / TOP COLUMN: Mode Bar + Board + Playback */}
+            <div className="flex-1 min-h-0 min-w-0 flex flex-col gap-2">
             {/* Compact Top Mode & Status Bar */}
             <div className="shrink-0 flex items-center justify-between gap-2">
               <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/5 dark:bg-white/5 overflow-x-auto">
@@ -1103,11 +1105,12 @@ export default function App() {
                 </button>
               </div>
             </div>
+            </div>
 
-            {/* BOTTOM ZONE: Compact Tabbed Analysis Panel */}
-            <section className="shrink-0 h-[34%] sm:h-[32%] min-h-[162px] max-h-[250px] max-w-4xl w-full mx-auto bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex flex-col overflow-hidden">
+            {/* BOTTOM (Mobile) / RIGHT SIDEBAR (Desktop) Panel */}
+            <section className="shrink-0 h-[34%] sm:h-[32%] min-h-[162px] max-h-[250px] max-w-4xl w-full mx-auto lg:h-full lg:max-h-none lg:w-[400px] xl:w-[440px] lg:mx-0 bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex flex-col overflow-hidden">
               {/* Dock Tab Bar */}
-              <div className="shrink-0 flex items-center justify-between gap-2 px-2 py-1 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
+              <div className="shrink-0 flex items-center justify-between gap-2 px-2 lg:px-3 py-1 lg:py-2 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
                 <div className="flex items-center gap-0.5 overflow-x-auto">
                   {(
                     [
@@ -1195,8 +1198,8 @@ export default function App() {
                     </button>
                   </div>
                 ) : dockTab === 'analysis' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 h-full items-start">
-                    <div className="sm:col-span-7 space-y-1.5 min-w-0">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 lg:grid-cols-1 gap-2.5 lg:gap-4 h-full lg:h-auto items-start lg:p-1">
+                    <div className="sm:col-span-7 lg:col-span-1 space-y-1.5 lg:space-y-2.5 min-w-0">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] text-neutral-500 font-mono tabular-nums truncate">
                           {analysisSnap
@@ -1285,7 +1288,7 @@ export default function App() {
                       )}
                     </div>
 
-                    <div className="sm:col-span-5 space-y-1.5 min-w-0">
+                    <div className="sm:col-span-5 lg:col-span-1 space-y-1.5 lg:space-y-2.5 min-w-0 lg:pt-3 lg:border-t lg:border-black/8 lg:dark:border-white/8">
                       <div className="flex items-center justify-between text-[11px] text-neutral-500">
                         <span>Curva de ventaja</span>
                         {reviewAccuracy && (

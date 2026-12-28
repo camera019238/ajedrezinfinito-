@@ -14,6 +14,7 @@ import {
 } from './src/chess/engine.ts';
 import type { Color, GameState, PieceType } from './src/chess/types.ts';
 
+dotenv.config({ path: '.env.local' });
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -245,8 +246,19 @@ function checkRateLimit(ip: string, max = 8, windowMs = 60_000): boolean {
   return true;
 }
 
+function getEnvAdminPassword(): string {
+  const raw = (process.env.ADMIN_PASSWORD || '').trim();
+  if (
+    raw.length >= 2 &&
+    ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'")))
+  ) {
+    return raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
 function isEnvPasswordConfigured(): boolean {
-  return Boolean((process.env.ADMIN_PASSWORD || '').trim());
+  return Boolean(getEnvAdminPassword());
 }
 
 function getAuthState() {
@@ -521,7 +533,7 @@ app.post('/api/admin/login', (req, res) => {
     return;
   }
 
-  const envPwd = (process.env.ADMIN_PASSWORD || '').trim();
+  const envPwd = getEnvAdminPassword();
   let valid = false;
   if (envPwd) {
     valid = timingSafeEqualsString(password, envPwd);
