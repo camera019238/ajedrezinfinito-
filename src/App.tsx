@@ -995,11 +995,11 @@ function AppContent() {
       } flex flex-col bg-[#f6f5f2] dark:bg-[#121417] text-[#141619] dark:text-[#f2f4f7] transition-colors duration-200`}
     >
       {/* Top Bar Contract: 3 zones (Wordmark — Nav Links — Primary Action) */}
-      <header className="shrink-0 z-30 h-12 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-b border-black/10 dark:border-white/10">
-        <div className="max-w-7xl h-full mx-auto px-3 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
+      <header className="relative shrink-0 z-30 h-12 bg-[#f6f5f2] dark:bg-[#121417] border-b border-black/10 dark:border-white/10">
+        <div className="max-w-7xl h-full mx-auto px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-8">
           <button
             onClick={() => switchTab('play')}
-            className="font-display text-base sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left"
+            className="font-display text-sm sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left"
           >
             Ajedrez Infinito
           </button>
@@ -1023,7 +1023,7 @@ function AppContent() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <PWAInstallButton />
             <FirebaseAccountButton />
             <button
@@ -1031,7 +1031,7 @@ function AppContent() {
                 startNewStandardGame(undefined, 'bot');
                 setActiveTab('play');
               }}
-              className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+              className="min-h-[34px] px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
             >
               Nueva partida
             </button>

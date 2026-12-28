@@ -1120,6 +1120,8 @@ server.on('upgrade', (req, socket, head) => {
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit('connection', ws, req);
       });
+    } else {
+      socket.destroy();
     }
   } catch {
     socket.destroy();
@@ -1530,16 +1532,54 @@ function leaveRoom(_ws: WebSocket, client: { clientId: string; roomId: string | 
 async function start() {
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    if (!process.env.DISABLE_HMR) {
+      process.env.DISABLE_HMR = 'true';
+    }
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr:
-          process.env.DISABLE_HMR === 'true'
-            ? false
-            : { server, path: '/__vite_hmr' },
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/__vite_hmr' },
       },
       appType: 'spa',
     });
+    if (process.env.DISABLE_HMR === 'true') {
+      app.use((req, res, next) => {
+        if (req.path !== '/@vite/client') return next();
+        delete req.headers['if-none-match'];
+        const chunks: Buffer[] = [];
+        const origWrite = res.write.bind(res);
+        const origEnd = res.end.bind(res);
+        res.write = ((chunk: unknown, ...rest: unknown[]) => {
+          if (chunk) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8'));
+          }
+          return true;
+        }) as typeof res.write;
+        res.end = ((chunk?: unknown, ...rest: unknown[]) => {
+          if (chunk && typeof chunk !== 'function') {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof rest[0] === 'string' ? (rest[0] as BufferEncoding) : 'utf8'));
+          }
+          const raw = Buffer.concat(chunks).toString('utf8');
+          const patched = raw
+            .replace(
+              'transport.connect(createHMRHandler(handleMessage));',
+              '/* HMR disabled in preview */',
+            )
+            .replace(
+              'else throw new SendBeforeConnectError("send was called before connect");',
+              'else return;',
+            );
+          const buf = Buffer.from(patched, 'utf8');
+          res.removeHeader('Content-Length');
+          res.removeHeader('ETag');
+          res.setHeader('Content-Length', String(buf.length));
+          res.write = origWrite;
+          res.end = origEnd;
+          return origEnd(buf);
+        }) as typeof res.end;
+        return next();
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');

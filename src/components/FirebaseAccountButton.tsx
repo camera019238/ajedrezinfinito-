@@ -1,5 +1,6 @@
 import { Cloud, KeyRound, LogIn, LogOut, Server, Trophy, User as UserIcon, X } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useLocalAuth } from '../auth/LocalAuthContext.tsx';
 import { useFirebase } from '../firebase/FirebaseContext.tsx';
 
@@ -35,6 +36,15 @@ export const FirebaseAccountButton: React.FC = () => {
     return () => window.removeEventListener('mousedown', onOutside);
   }, [menuOpen]);
 
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [modalOpen]);
+
   const activeName =
     profile?.displayName ||
     user?.displayName ||
@@ -61,6 +71,7 @@ export const FirebaseAccountButton: React.FC = () => {
     <>
       {!isSignedInAny ? (
         <button
+          type="button"
           onClick={() => {
             clearLocalError();
             setModalOpen(true);
@@ -74,6 +85,7 @@ export const FirebaseAccountButton: React.FC = () => {
       ) : (
         <div className="relative" ref={menuRef}>
           <button
+            type="button"
             onClick={() => setMenuOpen((o) => !o)}
             className="min-h-[34px] px-2 py-1 rounded-lg border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
             aria-expanded={menuOpen}
@@ -95,7 +107,7 @@ export const FirebaseAccountButton: React.FC = () => {
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 mt-1.5 w-72 rounded-xl bg-white dark:bg-[#1a1d21] border border-black/12 dark:border-white/12 shadow-xl p-3 space-y-3 z-50">
+            <div className="fixed sm:absolute right-2 sm:right-0 top-13 sm:top-auto sm:mt-1.5 w-72 max-w-[calc(100vw-1rem)] rounded-xl bg-white dark:bg-[#1a1d21] border border-black/12 dark:border-white/12 shadow-xl p-3 space-y-3 z-50">
               <div className="flex items-center gap-2.5 pb-2.5 border-b border-black/8 dark:border-white/8">
                 {user?.photoURL ? (
                   <img
@@ -206,178 +218,184 @@ export const FirebaseAccountButton: React.FC = () => {
       )}
 
       {/* Unified Auth Modal: Independent Account (without Firebase) OR Google Firebase */}
-      {modalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setModalOpen(false)}
-        >
+      {modalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="w-full max-w-md bg-white dark:bg-[#1a1d21] border border-black/12 dark:border-white/12 rounded-2xl shadow-2xl p-5 space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-[100] bg-black/45 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+            onClick={() => setModalOpen(false)}
           >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-semibold tracking-tight">Iniciar sesión</h3>
-              <button
-                onClick={() => setModalOpen(false)}
-                className="p-1 rounded-lg text-neutral-500 hover:bg-black/5 dark:hover:bg-white/5"
-                aria-label="Cerrar"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+            <div
+              className="my-auto w-full max-w-md bg-white dark:bg-[#1a1d21] text-neutral-900 dark:text-neutral-100 border border-black/12 dark:border-white/12 rounded-2xl shadow-2xl p-5 space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-semibold tracking-tight">Iniciar sesión</h3>
+                <button
+                  type="button"
+                  onClick={() => setModalOpen(false)}
+                  className="p-1 rounded-lg text-neutral-500 hover:bg-black/5 dark:hover:bg-white/5"
+                  aria-label="Cerrar"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
-            {/* Method Selector */}
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5 text-xs">
-              <button
-                onClick={() => setProviderTab('local')}
-                className={`py-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors ${
-                  providerTab === 'local'
-                    ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
-                    : 'text-neutral-500'
-                }`}
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                Cuenta propia
-              </button>
-              <button
-                onClick={() => setProviderTab('firebase')}
-                className={`py-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors ${
-                  providerTab === 'firebase'
-                    ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
-                    : 'text-neutral-500'
-                }`}
-              >
-                <Cloud className="w-3.5 h-3.5" />
-                Google (Firebase)
-              </button>
-            </div>
+              {/* Method Selector */}
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setProviderTab('local')}
+                  className={`py-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                    providerTab === 'local'
+                      ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+                      : 'text-neutral-500'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  Cuenta propia
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProviderTab('firebase')}
+                  className={`py-2 rounded-md font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                    providerTab === 'firebase'
+                      ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+                      : 'text-neutral-500'
+                  }`}
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  Google (Firebase)
+                </button>
+              </div>
 
-            {providerTab === 'local' ? (
-              <form onSubmit={(e) => void handleLocalSubmit(e)} className="space-y-3">
-                <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                  Sesión independiente de Firebase con cifrado AES-256-GCM y almacenamiento propio en el servidor.
-                </p>
+              {providerTab === 'local' ? (
+                <form onSubmit={(e) => void handleLocalSubmit(e)} className="space-y-3">
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    Sesión independiente de Firebase con cifrado AES-256-GCM y almacenamiento propio en el servidor.
+                  </p>
 
-                <div className="flex gap-1 p-0.5 rounded-lg bg-black/5 dark:bg-white/5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      clearLocalError();
-                      setAuthAction('login');
-                    }}
-                    className={`flex-1 py-1.5 rounded-md font-medium ${
-                      authAction === 'login'
-                        ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
-                        : 'text-neutral-500'
-                    }`}
-                  >
-                    Ya tengo cuenta
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      clearLocalError();
-                      setAuthAction('register');
-                    }}
-                    className={`flex-1 py-1.5 rounded-md font-medium ${
-                      authAction === 'register'
-                        ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
-                        : 'text-neutral-500'
-                    }`}
-                  >
-                    Crear cuenta
-                  </button>
-                </div>
+                  <div className="flex gap-1 p-0.5 rounded-lg bg-black/5 dark:bg-white/5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearLocalError();
+                        setAuthAction('login');
+                      }}
+                      className={`flex-1 py-1.5 rounded-md font-medium ${
+                        authAction === 'login'
+                          ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      Ya tengo cuenta
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearLocalError();
+                        setAuthAction('register');
+                      }}
+                      className={`flex-1 py-1.5 rounded-md font-medium ${
+                        authAction === 'register'
+                          ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      Crear cuenta
+                    </button>
+                  </div>
 
-                <label className="block space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
-                  Usuario
-                  <input
-                    type="text"
-                    required
-                    minLength={3}
-                    maxLength={24}
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="ej. carlos_99"
-                    autoComplete="username"
-                    className="w-full px-3 py-2 text-sm text-neutral-900 dark:text-white rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
-                  />
-                </label>
-
-                {authAction === 'register' && (
                   <label className="block space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
-                    Nombre visible (opcional)
+                    Usuario
                     <input
                       type="text"
-                      maxLength={40}
-                      value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
-                      placeholder="Tu nombre"
+                      required
+                      minLength={3}
+                      maxLength={24}
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="ej. carlos_99"
+                      autoComplete="username"
                       className="w-full px-3 py-2 text-sm text-neutral-900 dark:text-white rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
                     />
                   </label>
-                )}
 
-                <label className="block space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
-                  Contraseña
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    maxLength={128}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Mínimo 6 caracteres"
-                    autoComplete={authAction === 'login' ? 'current-password' : 'new-password'}
-                    className="w-full px-3 py-2 text-sm text-neutral-900 dark:text-white rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
-                  />
-                </label>
+                  {authAction === 'register' && (
+                    <label className="block space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
+                      Nombre visible (opcional)
+                      <input
+                        type="text"
+                        maxLength={40}
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder="Tu nombre"
+                        className="w-full px-3 py-2 text-sm text-neutral-900 dark:text-white rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
+                      />
+                    </label>
+                  )}
 
-                {localError && (
-                  <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 px-3 py-2 rounded-lg">
-                    {localError}
-                  </div>
-                )}
+                  <label className="block space-y-1 text-xs text-neutral-600 dark:text-neutral-400">
+                    Contraseña
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      maxLength={128}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Mínimo 6 caracteres"
+                      autoComplete={authAction === 'login' ? 'current-password' : 'new-password'}
+                      className="w-full px-3 py-2 text-sm text-neutral-900 dark:text-white rounded-lg border border-black/15 dark:border-white/15 bg-transparent"
+                    />
+                  </label>
 
-                <button
-                  type="submit"
-                  disabled={localLoading}
-                  className="w-full min-h-[42px] py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium transition-colors"
-                >
-                  {localLoading
-                    ? 'Procesando…'
-                    : authAction === 'login'
-                      ? 'Iniciar sesión'
-                      : 'Registrarme y entrar'}
-                </button>
-              </form>
-            ) : (
-              <div className="space-y-3">
-                <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                  Sincroniza tu perfil, partidas y salas multijugador entre dispositivos con tu cuenta de Google en Firebase.
-                </p>
-                {authError && (
-                  <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 px-3 py-2 rounded-lg">
-                    {authError}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  disabled={!authReady || signingIn}
-                  onClick={async () => {
-                    const u = await signInWithGoogle();
-                    if (u) setModalOpen(false);
-                  }}
-                  className="w-full min-h-[42px] py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
-                >
-                  <LogIn className="w-4 h-4" />
-                  {signingIn ? 'Abriendo Google…' : 'Continuar con Google'}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+                  {localError && (
+                    <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 px-3 py-2 rounded-lg">
+                      {localError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={localLoading}
+                    className="w-full min-h-[42px] py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium transition-colors"
+                  >
+                    {localLoading
+                      ? 'Procesando…'
+                      : authAction === 'login'
+                        ? 'Iniciar sesión'
+                        : 'Registrarme y entrar'}
+                  </button>
+                </form>
+              ) : (
+                <div className="space-y-3">
+                  <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                    Sincroniza tu perfil, partidas y salas multijugador entre dispositivos con tu cuenta de Google en Firebase.
+                  </p>
+                  {authError && (
+                    <div className="text-xs text-red-700 dark:text-red-300 bg-red-500/10 px-3 py-2 rounded-lg">
+                      {authError}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!authReady || signingIn}
+                    onClick={async () => {
+                      const u = await signInWithGoogle();
+                      if (u) setModalOpen(false);
+                    }}
+                    className="w-full min-h-[42px] py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    {signingIn ? 'Abriendo Google…' : 'Continuar con Google'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
     </>
   );
 };
