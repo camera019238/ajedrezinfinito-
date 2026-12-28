@@ -391,6 +391,17 @@ export interface AdminSecretPerks {
   extraUndoEnabled: boolean;
   subtleEvalCorner: boolean;
   allowIllegalMoves: boolean;
+
+  // Absurd & Hilarious Admin Cheats ("Gilipolleces de Admin")
+  nuclearPawn: boolean; // Peón nuclear: al capturar desata una explosión 3x3 que vaporiza enemigos alrededor
+  laserSniper: boolean; // Francotirador orbital: Alt/Shift+Click o mira para vaporizar piezas con rayo láser
+  clickPromote: boolean; // Alquimia instantánea: Clic derecho sobre piezas propias las transmuta en Dama
+  quantumKing: boolean; // Rey cuántico: Puede teletransportarse a cualquier casilla libre del tablero
+  zaWarudo: boolean; // Za Warudo: Parálisis temporal del rival / forzar blunder cósmico inmediato
+  bribeReferee: boolean; // Soborno a la FIDE: Victoria legal automática por supuestas infracciones del rival
+  memeSounds: boolean; // Efectos Meme MLG: Bocinas de aire, bonks, 808 sub-bass y fanfarrias absurdas
+  rivalPanic: boolean; // Bocadillos de pánico: Pensamientos ridículos flotantes sobre el rey rival
+  summonReinforcements: boolean; // Despliegue aéreo: Invocación de piezas paracaidistas en casillas libres
 }
 
 export const DEFAULT_ADMIN_PERKS: AdminSecretPerks = {
@@ -402,4 +413,15 @@ export const DEFAULT_ADMIN_PERKS: AdminSecretPerks = {
   extraUndoEnabled: false,
   subtleEvalCorner: false,
   allowIllegalMoves: false,
+
+  nuclearPawn: false,
+  laserSniper: false,
+  clickPromote: false,
+  quantumKing: false,
+  zaWarudo: false,
+  bribeReferee: false,
+  memeSounds: false,
+  rivalPanic: false,
+  summonReinforcements: false,
 };
+

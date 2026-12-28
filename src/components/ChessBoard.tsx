@@ -108,6 +108,18 @@ interface ChessBoardProps {
   } | null;
   secretEvalText?: string | null;
   allowIllegalMoves?: boolean;
+  nuclearBlast?: { at: Coord; key: number } | null;
+  laserBeam?: { at: Coord; key: number } | null;
+  laserMode?: boolean;
+  laserSniperActive?: boolean;
+  onLaserClick?: (coord: Coord) => void;
+  quantumKingActive?: boolean;
+  clickPromoteActive?: boolean;
+  onTransmutePiece?: (coord: Coord) => void;
+  rivalPanicText?: string | null;
+  boardShakeKey?: number;
+  summoningPiece?: PieceType | null;
+  onSummonDrop?: (coord: Coord) => void;
 }
 
 export const ChessBoard: React.FC<ChessBoardProps> = ({
@@ -131,6 +143,18 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   secretHint = null,
   secretEvalText = null,
   allowIllegalMoves = false,
+  nuclearBlast = null,
+  laserBeam = null,
+  laserMode = false,
+  laserSniperActive = false,
+  onLaserClick,
+  quantumKingActive = false,
+  clickPromoteActive = false,
+  onTransmutePiece,
+  rivalPanicText = null,
+  boardShakeKey = 0,
+  summoningPiece = null,
+  onSummonDrop,
 }) => {
   const { rows, cols, board, turn } = state;
   const boardRef = useRef<HTMLDivElement | null>(null);
@@ -437,6 +461,15 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       return true;
     }
 
+    if (quantumKingActive) {
+      const movingPiece = board[from.r]?.[from.c];
+      if (movingPiece && movingPiece.type === 'k' && !board[to.r]?.[to.c]) {
+        onMove?.(from, to);
+        setSelected(null);
+        return true;
+      }
+    }
+
     if (allowIllegalMoves && (from.r !== to.r || from.c !== to.c)) {
       const movingPiece = board[from.r]?.[from.c];
       const targetPiece = board[to.r]?.[to.c];
@@ -493,6 +526,20 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       e.preventDefault();
       setRightDragStart(coord);
       return;
+    }
+
+    if (laserMode || (laserSniperActive && (e.altKey || e.shiftKey))) {
+      e.preventDefault();
+      onLaserClick?.(coord);
+      return;
+    }
+
+    if (summoningPiece) {
+      e.preventDefault();
+      if (!board[coord.r]?.[coord.c]) {
+        onSummonDrop?.(coord);
+        return;
+      }
     }
 
     if (editorMode) {
@@ -583,7 +630,19 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
     if (rightDragStart) {
       const endCoord = clientToCoord(e.clientX, e.clientY);
-      if (endCoord) toggleArrow(rightDragStart, endCoord);
+      if (endCoord) {
+        if (
+          clickPromoteActive &&
+          onTransmutePiece &&
+          endCoord.r === rightDragStart.r &&
+          endCoord.c === rightDragStart.c &&
+          board[endCoord.r]?.[endCoord.c]
+        ) {
+          onTransmutePiece(endCoord);
+        } else {
+          toggleArrow(rightDragStart, endCoord);
+        }
+      }
       setRightDragStart(null);
       return;
     }
@@ -665,7 +724,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
       {/* Board Frame */}
       <div
-        className="relative flex-1 min-w-0 p-1.5 sm:p-2 shadow-[0_10px_30px_rgba(0,0,0,0.16)] transition-colors duration-200"
+        className={`relative flex-1 min-w-0 p-1.5 sm:p-2 shadow-[0_10px_30px_rgba(0,0,0,0.16)] transition-colors duration-200 ${
+          boardShakeKey ? 'anim-board-shake' : ''
+        }`}
         style={{
           backgroundColor: theme.frame,
           borderRadius: `${settings.boardRadius}px`,
@@ -674,7 +735,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       >
         <div
           ref={boardRef}
-          className="relative w-full overflow-hidden"
+          className={`relative w-full overflow-hidden ${
+            laserMode ? 'cursor-crosshair' : summoningPiece ? 'cursor-copy' : ''
+          }`}
           style={{
             aspectRatio,
             borderRadius: `${Math.max(0, settings.boardRadius - 5)}px`,
@@ -797,6 +860,21 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                       ) : (
                         <div className="w-[30%] h-[30%] rounded-full bg-black/22" />
                       )}
+                    </div>
+                  )}
+
+                  {/* Quantum King Move Teleportation Halo */}
+                  {quantumKingActive &&
+                    selected &&
+                    board[selected.r]?.[selected.c]?.type === 'k' &&
+                    !piece && (
+                      <div className="absolute inset-1.5 rounded-full border-2 border-purple-400/80 bg-purple-500/20 animate-pulse pointer-events-none z-15 shadow-[0_0_10px_rgba(168,85,247,0.5)]" />
+                    )}
+
+                  {/* Reinforcement Summon Target */}
+                  {summoningPiece && !piece && (
+                    <div className="absolute inset-1 rounded-lg border-2 border-dashed border-emerald-400/75 bg-emerald-500/15 pointer-events-none z-15 flex items-center justify-center text-xs text-emerald-700 dark:text-emerald-300 font-bold">
+                      +
                     </div>
                   )}
 
@@ -1012,6 +1090,62 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               </div>
             </div>
           )}
+
+          {/* Nuclear Pawn 3x3 Blast Wave */}
+          {nuclearBlast && (
+            <div
+              key={nuclearBlast.key}
+              className="absolute z-45 pointer-events-none -translate-x-1/2 -translate-y-1/2 flex items-center justify-center animate-ping"
+              style={{
+                left: `${coordToCenterPct(nuclearBlast.at).x}%`,
+                top: `${coordToCenterPct(nuclearBlast.at).y}%`,
+                width: `${(2.8 / cols) * 100}%`,
+                height: `${(2.8 / rows) * 100}%`,
+              }}
+            >
+              <div className="w-full h-full rounded-full bg-gradient-to-r from-red-600 via-orange-500 to-yellow-300 opacity-90 blur-[2px] border-4 border-yellow-200" />
+            </div>
+          )}
+
+          {/* Orbital Laser Beam */}
+          {laserBeam && (
+            <div
+              key={laserBeam.key}
+              className="absolute top-0 z-45 pointer-events-none -translate-x-1/2"
+              style={{
+                left: `${coordToCenterPct(laserBeam.at).x}%`,
+                height: `${coordToCenterPct(laserBeam.at).y}%`,
+                width: '6px',
+                background: 'linear-gradient(to bottom, #ff0000, #ff4d4d, #ffffff)',
+                boxShadow: '0 0 16px #ff0000, 0 0 32px #ff4d4d',
+              }}
+            >
+              <div className="absolute bottom-0 -left-6 -right-6 h-12 rounded-full bg-red-500/80 blur-md animate-ping" />
+            </div>
+          )}
+
+          {/* Rival Panic Speech Bubble */}
+          {rivalPanicText && (() => {
+            const oppColor = turn === 'w' ? 'b' : 'w';
+            const oppKing = findKing(board, oppColor);
+            if (!oppKing) return null;
+            const center = coordToCenterPct(oppKing);
+            return (
+              <div
+                className="absolute z-45 pointer-events-none -translate-x-1/2 -translate-y-full transition-all duration-300"
+                style={{
+                  left: `${center.x}%`,
+                  top: `${Math.max(2, center.y - 6)}%`,
+                }}
+              >
+                <div className="bg-white/95 dark:bg-neutral-900/95 border-2 border-amber-500/80 text-neutral-900 dark:text-neutral-100 text-[11px] font-black px-2.5 py-1 rounded-2xl shadow-2xl max-w-[200px] text-center leading-tight flex items-center gap-1.5 animate-bounce backdrop-blur-md">
+                  <span>😰</span>
+                  <span>{rivalPanicText}</span>
+                </div>
+                <div className="w-2.5 h-2.5 bg-white/95 dark:bg-neutral-900/95 border-r-2 border-b-2 border-amber-500/80 rotate-45 mx-auto -mt-1.5" />
+              </div>
+            );
+          })()}
         </div>
         {secretEvalText && (
           <span

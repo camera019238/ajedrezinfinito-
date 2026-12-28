@@ -138,6 +138,15 @@ interface AdminPersistedStore {
     extraUndoEnabled: boolean;
     subtleEvalCorner: boolean;
     allowIllegalMoves: boolean;
+    nuclearPawn: boolean;
+    laserSniper: boolean;
+    clickPromote: boolean;
+    quantumKing: boolean;
+    zaWarudo: boolean;
+    bribeReferee: boolean;
+    memeSounds: boolean;
+    rivalPanic: boolean;
+    summonReinforcements: boolean;
   };
 }
 
@@ -159,6 +168,15 @@ const DEFAULT_SECRET_PERKS: AdminPersistedStore['secretPerks'] = {
   extraUndoEnabled: false,
   subtleEvalCorner: false,
   allowIllegalMoves: false,
+  nuclearPawn: false,
+  laserSniper: false,
+  clickPromote: false,
+  quantumKing: false,
+  zaWarudo: false,
+  bribeReferee: false,
+  memeSounds: false,
+  rivalPanic: false,
+  summonReinforcements: false,
 };
 
 let adminStore: AdminPersistedStore = {
@@ -1259,6 +1277,15 @@ app.post('/api/admin/secret-perks', requireAdmin, (req, res) => {
   if (typeof body.extraUndoEnabled === 'boolean') sp.extraUndoEnabled = body.extraUndoEnabled;
   if (typeof body.subtleEvalCorner === 'boolean') sp.subtleEvalCorner = body.subtleEvalCorner;
   if (typeof body.allowIllegalMoves === 'boolean') sp.allowIllegalMoves = body.allowIllegalMoves;
+  if (typeof body.nuclearPawn === 'boolean') sp.nuclearPawn = body.nuclearPawn;
+  if (typeof body.laserSniper === 'boolean') sp.laserSniper = body.laserSniper;
+  if (typeof body.clickPromote === 'boolean') sp.clickPromote = body.clickPromote;
+  if (typeof body.quantumKing === 'boolean') sp.quantumKing = body.quantumKing;
+  if (typeof body.zaWarudo === 'boolean') sp.zaWarudo = body.zaWarudo;
+  if (typeof body.bribeReferee === 'boolean') sp.bribeReferee = body.bribeReferee;
+  if (typeof body.memeSounds === 'boolean') sp.memeSounds = body.memeSounds;
+  if (typeof body.rivalPanic === 'boolean') sp.rivalPanic = body.rivalPanic;
+  if (typeof body.summonReinforcements === 'boolean') sp.summonReinforcements = body.summonReinforcements;
   saveAdminStore();
   logAudit('admin:private_update', 'Preferencias privadas actualizadas.', req.ip || 'unknown');
   res.json({ ok: true, secretPerks: adminStore.secretPerks });

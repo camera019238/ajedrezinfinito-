@@ -218,6 +218,69 @@ class ChessSoundEngine {
       this.playTone(ctx, dest, 'square', 220, 180, t, 0.07, 0.2);
     }
   }
+
+  /**
+   * Synthesizes hilarious meme sound effects with zero external audio assets
+   */
+  public playMeme(
+    meme: 'airhorn' | 'bonk' | 'boom' | 'laser' | 'teleport' | 'magic' | 'victory',
+    volume = 0.8,
+  ): void {
+    if (volume <= 0) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const t = ctx.currentTime;
+    const gainMaster = ctx.createGain();
+    gainMaster.gain.value = Math.max(0, Math.min(1, volume)) * 0.55;
+    gainMaster.connect(ctx.destination);
+
+    if (meme === 'airhorn') {
+      // Iconic MLG airhorn stutter blast
+      const blasts = [0, 0.11, 0.22, 0.38];
+      blasts.forEach((offset, idx) => {
+        const dur = idx === blasts.length - 1 ? 0.42 : 0.09;
+        [466, 700, 932].forEach((freq) => {
+          this.playTone(ctx, gainMaster, 'sawtooth', freq, freq * 1.01, t + offset, dur, 0.32);
+        });
+      });
+    } else if (meme === 'bonk') {
+      // Comic wooden hollow bonk
+      this.playTone(ctx, gainMaster, 'sine', 680, 95, t, 0.16, 0.65);
+      this.playNoise(ctx, gainMaster, t, 0.04, 900, 0.4);
+    } else if (meme === 'boom') {
+      // 808 tactical detonation sub-bass drop & explosion rumble
+      this.playTone(ctx, gainMaster, 'sine', 110, 24, t, 0.75, 0.95);
+      this.playNoise(ctx, gainMaster, t, 0.45, 220, 0.85);
+      this.playNoise(ctx, gainMaster, t + 0.04, 0.35, 120, 0.6);
+    } else if (meme === 'laser') {
+      // Sci-fi orbital laser zap
+      this.playTone(ctx, gainMaster, 'sawtooth', 3600, 65, t, 0.18, 0.75);
+      this.playNoise(ctx, gainMaster, t, 0.08, 2400, 0.4);
+    } else if (meme === 'teleport') {
+      // Cosmic quantum warp shimmer
+      this.playTone(ctx, gainMaster, 'triangle', 220, 1850, t, 0.28, 0.5);
+      this.playTone(ctx, gainMaster, 'sine', 440, 2400, t + 0.03, 0.25, 0.4);
+    } else if (meme === 'magic') {
+      // Celestial transmuting chime
+      [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98].forEach((f, idx) => {
+        this.playTone(ctx, gainMaster, 'sine', f, f, t + idx * 0.045, 0.25, 0.4);
+      });
+    } else if (meme === 'victory') {
+      // Triumphant comedic fanfare
+      const notes = [
+        { f: 523.25, d: 0.12, del: 0 },
+        { f: 659.25, d: 0.12, del: 0.13 },
+        { f: 783.99, d: 0.12, del: 0.26 },
+        { f: 1046.5, d: 0.45, del: 0.39 },
+      ];
+      notes.forEach((n) => {
+        this.playTone(ctx, gainMaster, 'triangle', n.f, n.f, t + n.del, n.d, 0.5);
+        this.playTone(ctx, gainMaster, 'sine', n.f * 2, n.f * 2, t + n.del, n.d, 0.25);
+      });
+    }
+  }
 }
 
 export const soundEngine = new ChessSoundEngine();
+

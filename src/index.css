@@ -135,11 +135,26 @@
   padding-bottom: max(0.25rem, env(safe-area-inset-bottom));
 }
 
+@keyframes boardRumble {
+  0%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+  15% { transform: translate3d(-4px, 2px, 0) rotate(-0.5deg); }
+  30% { transform: translate3d(4px, -3px, 0) rotate(0.6deg); }
+  45% { transform: translate3d(-3px, -2px, 0) rotate(-0.3deg); }
+  60% { transform: translate3d(3px, 2px, 0) rotate(0.4deg); }
+  75% { transform: translate3d(-2px, 1px, 0) rotate(-0.2deg); }
+  90% { transform: translate3d(1px, -1px, 0) rotate(0.1deg); }
+}
+
+.anim-board-shake {
+  animation: boardRumble 0.45s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .anim-check-pulse,
   .anim-capture-burst,
   .anim-captured-fade,
-  .anim-piece-pop {
+  .anim-piece-pop,
+  .anim-board-shake {
     animation: none !important;
   }
 }

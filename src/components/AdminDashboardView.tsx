@@ -1033,6 +1033,242 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Section 2: Absurd & Hilarious Powers ("Gilipolleces de Admin") */}
+          <div className="bg-white dark:bg-[#1a1d21] border border-amber-500/25 dark:border-amber-400/25 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold flex items-center gap-2 text-amber-700 dark:text-amber-300">
+                  <span>💥</span>
+                  <span>Poderes Absurdos & Destrucción ("Gilipolleces de Admin")</span>
+                </h3>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Trucos descarados y divertidos para reventar partidas contra el bot o amigos con humor.
+                </p>
+              </div>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 font-bold border border-amber-500/30">
+                100% Troll
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {/* Nuclear Pawn */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-orange-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-orange-700 dark:text-orange-400">
+                    <span>💣</span>
+                    <span>Peón Nuclear (C4 Táctico)</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Al capturar con peón desata una onda expansiva 3x3 que vaporiza todas las piezas enemigas adyacentes con temblor de pantalla y explosión 808.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.nuclearPawn}
+                  onChange={(e) => updateSecretPerks({ nuclearPawn: e.target.checked })}
+                  className="accent-orange-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Laser Sniper */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-red-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-red-700 dark:text-red-400">
+                    <span>🎯</span>
+                    <span>Francotirador Láser Orbital</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Habilita la mira telescópica (o pulsa Shift/Alt+Clic) sobre cualquier pieza rival para aniquilarla en el acto con un rayo caído del cielo.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.laserSniper}
+                  onChange={(e) => updateSecretPerks({ laserSniper: e.target.checked })}
+                  className="accent-red-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Click Promote / Divine Alchemy */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-yellow-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-yellow-800 dark:text-yellow-400">
+                    <span>👑</span>
+                    <span>Alquimia Divina (Clic Derecho = Dama)</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Haz clic derecho sobre cualquier pieza propia para transformarla al instante en Dama (o ciclar a Canciller y Arzobispo).
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.clickPromote}
+                  onChange={(e) => updateSecretPerks({ clickPromote: e.target.checked })}
+                  className="accent-yellow-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Quantum King */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-purple-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-purple-700 dark:text-purple-400">
+                    <span>🌀</span>
+                    <span>Rey Cuántico (Teletransporte)</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Tu rey rompe la física: puede teletransportarse a cualquier casilla vacía del tablero sin importar la distancia ni los jaques.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.quantumKing}
+                  onChange={(e) => updateSecretPerks({ quantumKing: e.target.checked })}
+                  className="accent-purple-600 w-4 h-4 shrink-0"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Section 3: Psychological Warfare & Cosmic Chaos */}
+          <div className="bg-white dark:bg-[#1a1d21] border border-purple-500/25 dark:border-purple-400/25 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold flex items-center gap-2 text-purple-700 dark:text-purple-300">
+                  <span>🎭</span>
+                  <span>Guerra Psicológica & Caos Cósmico</span>
+                </h3>
+                <p className="text-xs text-neutral-500 mt-0.5">
+                  Efectos absurdos de audio, sobornos, parálisis temporal y bocadillos de pánico del oponente.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {/* Za Warudo */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-amber-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
+                    <span>⏳</span>
+                    <span>Za Warudo (Parálisis Temporal)</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Habilita el botón de congelar el tiempo del reloj y aturdir al rival (+45 segundos de reloj para ti).
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.zaWarudo}
+                  onChange={(e) => updateSecretPerks({ zaWarudo: e.target.checked })}
+                  className="accent-amber-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Bribe Referee */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-emerald-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+                    <span>⚖️</span>
+                    <span>Soborno a la FIDE (Victoria Legal)</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Botón de victoria instantánea por descalificación reglamentaria del rival con acta oficial cómica.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.bribeReferee}
+                  onChange={(e) => updateSecretPerks({ bribeReferee: e.target.checked })}
+                  className="accent-emerald-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Meme Sound Effects */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-pink-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-pink-700 dark:text-pink-400">
+                    <span>📯</span>
+                    <span>Efectos de Sonido Meme MLG</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Reemplaza sonidos con bocinas de aire MLG (Airhorn), "¡BONK!" en capturas, sub-bass 808 en piezas mayores y fanfarrias.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.memeSounds}
+                  onChange={(e) => updateSecretPerks({ memeSounds: e.target.checked })}
+                  className="accent-pink-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Rival Panic Bubbles */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-blue-500/40 cursor-pointer transition-colors">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-blue-700 dark:text-blue-400">
+                    <span>💭</span>
+                    <span>Bocadillos de Pánico del Rival</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Muestra pensamientos histéricos y quejas hilarantes que flotan en tiempo real sobre el rey del oponente.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.rivalPanic}
+                  onChange={(e) => updateSecretPerks({ rivalPanic: e.target.checked })}
+                  className="accent-blue-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              {/* Reinforcements */}
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-teal-500/40 cursor-pointer transition-colors md:col-span-2">
+                <div>
+                  <div className="font-semibold flex items-center gap-1.5 text-teal-700 dark:text-teal-400">
+                    <span>🪂</span>
+                    <span>Despliegue Aéreo de Refuerzos</span>
+                  </div>
+                  <div className="text-[11px] text-neutral-500 mt-0.5">
+                    Habilita el botón de soltar un caballo, dama, torre, canciller o arzobispo paracaidista en cualquier casilla libre de tu retaguardia.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.summonReinforcements}
+                  onChange={(e) => updateSecretPerks({ summonReinforcements: e.target.checked })}
+                  className="accent-teal-600 w-4 h-4 shrink-0"
+                />
+              </label>
+            </div>
+
+            {/* Audio Meme Sound Tester */}
+            <div className="pt-3 border-t border-black/8 dark:border-white/8 space-y-2">
+              <div className="text-xs font-medium text-neutral-600 dark:text-neutral-400 flex items-center gap-1.5">
+                <span>🔊</span>
+                <span>Probar efectos de sonido sintetizados:</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: 'airhorn', label: '📯 Bocina MLG' },
+                  { id: 'bonk', label: '🔨 ¡BONK!' },
+                  { id: 'boom', label: '💥 808 Boom' },
+                  { id: 'laser', label: '⚡ Láser Zap' },
+                  { id: 'teleport', label: '🌀 Teletransporte' },
+                  { id: 'magic', label: '✨ Alquimia' },
+                  { id: 'victory', label: '🎺 Fanfarria' },
+                ].map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => soundEngine.playMeme(s.id as any, 0.85)}
+                    className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-black/10 dark:border-white/10 transition-colors shadow-sm active:scale-95"
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

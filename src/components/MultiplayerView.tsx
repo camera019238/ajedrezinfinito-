@@ -1102,6 +1102,7 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
                   ? mpSecretHint.evalText
                   : null
               }
+              allowIllegalMoves={Boolean(adminToken && secretPerks?.allowIllegalMoves)}
             />
           </div>
 

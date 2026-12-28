@@ -847,6 +847,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
                   ? mpSecretHint.evalText
                   : null
               }
+              allowIllegalMoves={Boolean(adminToken && secretPerks?.allowIllegalMoves)}
             />
           </div>
 

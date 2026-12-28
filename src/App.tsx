@@ -40,6 +40,7 @@ import {
 import {
   cloneGameState,
   cloneStateWithoutHistory,
+  coordToAlgebraic,
   createStandardState,
   exportPgn,
   formatMoveSan,
@@ -66,7 +67,8 @@ import type {
   ReviewMoveDetail,
   VisualSettings,
 } from './chess/types.ts';
-import { DEFAULT_ADMIN_PERKS, DEFAULT_VISUAL_SETTINGS } from './chess/types.ts';
+import { DEFAULT_ADMIN_PERKS, DEFAULT_VISUAL_SETTINGS, PIECE_NAMES_ES } from './chess/types.ts';
+import { AdminCheatToolbar } from './components/AdminCheatToolbar.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
 import { BoardEditorView } from './components/BoardEditorView.tsx';
 import { BoardFitFrame } from './components/BoardFitFrame.tsx';
@@ -191,6 +193,15 @@ function AppContent() {
     to: Coord;
     evalText: string;
   } | null>(null);
+
+  // Active Cheat States
+  const [laserAiming, setLaserAiming] = useState(false);
+  const [laserBeam, setLaserBeam] = useState<{ at: Coord; key: number } | null>(null);
+  const [nuclearBlast, setNuclearBlast] = useState<{ at: Coord; key: number } | null>(null);
+  const [boardShakeKey, setBoardShakeKey] = useState<number>(0);
+  const [summoningPiece, setSummoningPiece] = useState<PieceType | null>(null);
+  const [rivalPanicText, setRivalPanicText] = useState<string | null>(null);
+  const [showBribeModal, setShowBribeModal] = useState(false);
 
   // History archive (local fallback + Firebase cloud + independent server account)
   const [localSavedGames, setLocalSavedGames] = useState<SavedGame[]>(loadSavedGames);
@@ -398,6 +409,31 @@ function AppContent() {
   const triggerMoveSound = useCallback(
     (nextState: GameState, isCapture: boolean, isCastling: boolean, isPromotion: boolean) => {
       if (!settings.soundEnabled) return;
+
+      // Meme sound pack override
+      if (adminToken && adminPerks.memeSounds) {
+        if (
+          nextState.status === 'checkmate' ||
+          nextState.status === 'stalemate' ||
+          nextState.status.startsWith('draw')
+        ) {
+          soundEngine.playMeme('victory', settings.soundVolume);
+          return;
+        }
+        if (nextState.status === 'check') {
+          soundEngine.playMeme('airhorn', settings.soundVolume);
+          return;
+        }
+        if (isPromotion) {
+          soundEngine.playMeme('magic', settings.soundVolume);
+          return;
+        }
+        if (isCapture) {
+          soundEngine.playMeme('bonk', settings.soundVolume);
+          return;
+        }
+      }
+
       if (
         nextState.status === 'checkmate' ||
         nextState.status === 'stalemate' ||
@@ -416,7 +452,7 @@ function AppContent() {
         soundEngine.play('move', settings.soundPack, settings.soundVolume);
       }
     },
-    [settings.soundEnabled, settings.soundPack, settings.soundVolume],
+    [settings.soundEnabled, settings.soundPack, settings.soundVolume, adminToken, adminPerks.memeSounds],
   );
 
   const archiveCurrentGame = useCallback(
@@ -496,6 +532,23 @@ function AppContent() {
     ],
   );
 
+  const PANIC_QUOTES = useMemo(
+    () => [
+      '¿Eso era un peón o un misil balístico?!',
+      '¡Mamá, ven a buscarme!',
+      'No me comas la dama, por favor...',
+      'Mi algoritmo no contemplaba esta salvajada.',
+      '¡Árbitro! ¡Esa pieza acaba de romper las leyes de la física!',
+      'Creo que apagué el horno... o quizá no.',
+      'Calculando probabilidad de victoria: 0.000001%.',
+      '¿Se puede pedir tablas por lloriqueo?',
+      '¡Esto no sale en el libro de aperturas!',
+      'Siento una perturbación en el tablero...',
+      '¿De verdad acaba de hacer eso?!',
+    ],
+    [],
+  );
+
   const handleUserMove = useCallback(
     (from: Coord, to: Coord, promotion?: PieceType) => {
       // Allow branching from historical ply in analysis mode
@@ -506,28 +559,64 @@ function AppContent() {
         : makeMove(baseState, from, to, promotion);
       if (!result) return;
 
-      setLiveState(result.state);
-      setViewPly(result.state.history.length);
+      let nextGameState = result.state;
+
+      // Nuclear Pawn 3x3 blast effect
+      if (adminToken && adminPerks.nuclearPawn && result.move.piece.type === 'p' && result.move.captured) {
+        const blastState = cloneGameState(result.state);
+        let vaporizedCount = 0;
+        const blastTo = result.move.to;
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const nr = blastTo.r + dr;
+            const nc = blastTo.c + dc;
+            if (nr >= 0 && nr < blastState.rows && nc >= 0 && nc < blastState.cols) {
+              const target = blastState.board[nr][nc];
+              if (target && target.color !== result.move.piece.color) {
+                blastState.board[nr][nc] = null;
+                vaporizedCount++;
+              }
+            }
+          }
+        }
+        setNuclearBlast({ at: blastTo, key: Date.now() });
+        setBoardShakeKey(Date.now());
+        setTimeout(() => setNuclearBlast(null), 800);
+        soundEngine.playMeme('boom', 0.95);
+        showToast(`💥 ¡DETONACIÓN NUCLEAR TÁCTICA! (${vaporizedCount} piezas enemigas vaporizadas)`);
+        nextGameState = blastState;
+      }
+
+      // Rival Panic quote
+      if (adminToken && adminPerks.rivalPanic) {
+        const randomQuote = PANIC_QUOTES[Math.floor(Math.random() * PANIC_QUOTES.length)];
+        setRivalPanicText(randomQuote);
+        setTimeout(() => setRivalPanicText(null), 6000);
+      }
+
+      setLiveState(nextGameState);
+      setViewPly(nextGameState.history.length);
       setCustomArrows([]);
       setAnalysisSnap(null);
 
       triggerMoveSound(
-        result.state,
+        nextGameState,
         Boolean(result.move.captured),
         Boolean(result.move.isCastling),
         Boolean(result.move.promotion),
       );
 
       if (playMode === 'local' && settings.flipOnTurnLocal) {
-        setFlipped(result.state.turn === 'b');
+        setFlipped(nextGameState.turn === 'b');
       }
 
       if (
-        result.state.status === 'checkmate' ||
-        result.state.status === 'stalemate' ||
-        result.state.status.startsWith('draw')
+        nextGameState.status === 'checkmate' ||
+        nextGameState.status === 'stalemate' ||
+        nextGameState.status.startsWith('draw')
       ) {
-        archiveCurrentGame(result.state, initialState, true);
+        archiveCurrentGame(nextGameState, initialState, true);
       }
     },
     [
@@ -541,8 +630,104 @@ function AppContent() {
       initialState,
       adminToken,
       adminPerks.allowIllegalMoves,
+      adminPerks.nuclearPawn,
+      adminPerks.rivalPanic,
+      PANIC_QUOTES,
+      showToast,
     ],
   );
+
+  const handleLaserClick = (coord: Coord) => {
+    const targetPiece = liveState.board[coord.r]?.[coord.c];
+    if (!targetPiece) {
+      showToast('Apunta a una pieza para disparar.');
+      return;
+    }
+    setLaserBeam({ at: coord, key: Date.now() });
+    setBoardShakeKey(Date.now());
+    soundEngine.playMeme('laser', 0.9);
+    setTimeout(() => setLaserBeam(null), 400);
+
+    const nextState = cloneGameState(liveState);
+    nextState.board[coord.r][coord.c] = null;
+    setLiveState(nextState);
+    showToast(
+      `⚡ ¡${PIECE_NAMES_ES[targetPiece.type]} ${targetPiece.color === 'w' ? 'blanca' : 'negra'} desintegrada por el rayo orbital!`,
+    );
+    setLaserAiming(false);
+  };
+
+  const handleTransmutePiece = (coord: Coord) => {
+    const p = liveState.board[coord.r]?.[coord.c];
+    if (!p) return;
+    const nextState = cloneGameState(liveState);
+    const nextType: PieceType =
+      p.type === 'p' ? 'q' : p.type === 'q' ? 'c' : p.type === 'c' ? 'a' : 'q';
+    nextState.board[coord.r][coord.c] = { ...p, type: nextType };
+    setLiveState(nextState);
+    soundEngine.playMeme('magic', 0.85);
+    showToast(`👑 ¡Alquimia Divina! Pieza transmutada a ${PIECE_NAMES_ES[nextType]}.`);
+  };
+
+  const handleSummonDrop = (coord: Coord) => {
+    if (!summoningPiece) return;
+    if (liveState.board[coord.r]?.[coord.c]) {
+      showToast('Esa casilla está ocupada.');
+      return;
+    }
+    const nextState = cloneGameState(liveState);
+    nextState.board[coord.r][coord.c] = {
+      type: summoningPiece,
+      color: playerColor,
+    };
+    setLiveState(nextState);
+    soundEngine.playMeme('bonk', 0.8);
+    showToast(
+      `🪂 ¡${PIECE_NAMES_ES[summoningPiece]} paracaidista desplegado en ${coordToAlgebraic(coord, nextState.rows)}!`,
+    );
+    setSummoningPiece(null);
+  };
+
+  const handleZaWarudo = () => {
+    setBoardShakeKey(Date.now());
+    soundEngine.playMeme('teleport', 0.9);
+    soundEngine.playMeme('bonk', 0.8);
+    if (botThinking) {
+      setBotThinking(false);
+    }
+    setRivalPanicText('¡¿EL TIEMPO SE HA DETENIDO?! ¡NO ME PUEDO MOVER!');
+    showToast('⏳ ¡ZA WARUDO! El rival ha quedado aturdido y paralizado en su cálculo.');
+  };
+
+  const handleBribeReferee = () => {
+    soundEngine.playMeme('victory', 0.95);
+    const nextState = cloneGameState(liveState);
+    nextState.status = 'resigned';
+    nextState.winner = playerColor;
+    setLiveState(nextState);
+    setShowBribeModal(true);
+    showToast('⚖️ ¡Soborno procesado! Victoria legal concedida por el Comité Arbitral.');
+  };
+
+  const handleFlipTable = () => {
+    setBoardShakeKey(Date.now());
+    soundEngine.playMeme('boom', 0.9);
+    const oppColor = playerColor === 'w' ? 'b' : 'w';
+    const nextState = cloneGameState(liveState);
+    let removed = 0;
+    for (let r = 0; r < nextState.rows; r++) {
+      for (let c = 0; c < nextState.cols; c++) {
+        const p = nextState.board[r][c];
+        if (p && p.color === oppColor && p.type !== 'k') {
+          nextState.board[r][c] = null;
+          removed++;
+        }
+      }
+    }
+    setLiveState(nextState);
+    setRivalPanicText('(╯°□°)╯ ¡EL RIVAL HA VOLCADO EL TABLERO!');
+    showToast(`💥 (╯°□°)╯︵ ┻━┻ ¡Has volcado el tablero! ${removed} piezas rivales salieron volando.`);
+  };
 
   // Bot turn runner
   useEffect(() => {
@@ -1130,6 +1315,22 @@ function AppContent() {
             </div>
 
             {/* TOP ZONE: Auto-Fitting ChessBoard */}
+            {/* Admin Superpowers Floating Toolbar */}
+            <AdminCheatToolbar
+              adminToken={adminToken}
+              perks={adminPerks}
+              gameState={displayedState}
+              playerColor={playerColor}
+              laserAiming={laserAiming}
+              onToggleLaser={setLaserAiming}
+              onZaWarudo={handleZaWarudo}
+              onBribeReferee={handleBribeReferee}
+              onSummonPieceSelect={setSummoningPiece}
+              summoningPiece={summoningPiece}
+              onFlipTable={handleFlipTable}
+              onToast={showToast}
+            />
+
             <BoardFitFrame
               rows={displayedState.rows}
               cols={displayedState.cols}
@@ -1174,6 +1375,18 @@ function AppContent() {
                     : null
                 }
                 allowIllegalMoves={Boolean(adminToken && adminPerks.allowIllegalMoves)}
+                nuclearBlast={nuclearBlast}
+                laserBeam={laserBeam}
+                laserMode={laserAiming}
+                laserSniperActive={Boolean(adminToken && adminPerks.laserSniper)}
+                onLaserClick={handleLaserClick}
+                quantumKingActive={Boolean(adminToken && adminPerks.quantumKing)}
+                clickPromoteActive={Boolean(adminToken && adminPerks.clickPromote)}
+                onTransmutePiece={handleTransmutePiece}
+                rivalPanicText={adminToken && adminPerks.rivalPanic ? rivalPanicText : null}
+                boardShakeKey={boardShakeKey}
+                summoningPiece={summoningPiece}
+                onSummonDrop={handleSummonDrop}
               />
             </BoardFitFrame>
 
@@ -1876,6 +2089,64 @@ function AppContent() {
 
       {/* Offline Connectivity Indicator */}
       <OfflineIndicator />
+
+      {/* Hilarious Bribe Referee FIDE Certificate Modal */}
+      {showBribeModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-[#1a1d21] border-2 border-amber-500/80 rounded-2xl p-6 max-w-md w-full shadow-2xl space-y-4">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-3">
+                <span className="text-3xl">📜</span>
+                <div>
+                  <h3 className="text-sm font-bold tracking-wide uppercase text-amber-700 dark:text-amber-400">
+                    Acta Arbitral Extraordinaria
+                  </h3>
+                  <p className="text-[11px] text-neutral-500">
+                    Comité de Homologación Exprés y Sobornos Legales FIDE 2026
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBribeModal(false)}
+                className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 text-neutral-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-xl p-3.5 text-xs space-y-2 text-neutral-700 dark:text-neutral-300">
+              <div className="font-semibold text-amber-900 dark:text-amber-200">
+                Dictamen Oficial Inapelable:
+              </div>
+              <p>
+                Tras una exhaustiva deliberación de 0.4 segundos y la oportuna recepción de ciertos "donativos desinteresados", se decreta la <strong>victoria inmediata por 1-0</strong> en favor del Administrador Supremo.
+              </p>
+              <div className="pt-1 text-[11px] space-y-1">
+                <div className="font-medium text-neutral-900 dark:text-white">Causas de descalificación del rival:</div>
+                <ul className="list-disc list-inside space-y-0.5 text-neutral-600 dark:text-neutral-400">
+                  <li>Sospecha de pestañear en notación algebraica prohibida.</li>
+                  <li>Utilización de peones con aerodinámica sospechosa.</li>
+                  <li>Falta de tributo y reverencia al Gran Maestro de la Sala.</li>
+                </ul>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBribeModal(false);
+                  soundEngine.playMeme('victory', 0.8);
+                }}
+                className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white shadow-md transition-all active:scale-95"
+              >
+                Aceptar la justa e incuestionable victoria 🏆
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Quiet Toast Notification */}
       {toast && (
