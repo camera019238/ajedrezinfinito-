@@ -14,7 +14,7 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocalAuth } from '../auth/LocalAuthContext.tsx';
 import { AnalysisEngine, formatEval } from '../chess/analysis.ts';
-import { exportPgn, getCapturedPieces, parseFen, stateToFen } from '../chess/engine.ts';
+import { exportPgn, getCapturedPieces, makeMoveForced, parseFen, stateToFen } from '../chess/engine.ts';
 import { BOARD_PRESETS, generateChess960Fen } from '../chess/presets.ts';
 import { soundEngine } from '../chess/sounds.ts';
 import type { AdminSecretPerks, Color, Coord, GameState, PieceType, VisualSettings } from '../chess/types.ts';
@@ -619,12 +619,20 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
   };
 
   const handleMove = async (from: Coord, to: Coord, promotion?: PieceType) => {
-    if (sendWs({ type: 'room:move', from, to, promotion })) return;
+    const allowFree = Boolean(adminToken && secretPerks?.allowIllegalMoves);
+    let moveState = activeRoom?.state;
+    if (allowFree && moveState) {
+      const forced = makeMoveForced(moveState, from, to, promotion);
+      if (forced) {
+        moveState = forced.state;
+      }
+    }
+    if (sendWs({ type: 'room:move', from, to, promotion, allowFree })) return;
     if (!activeRoom?.id) return;
     try {
       const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(activeRoom.id)}/move`, {
         method: 'POST',
-        body: JSON.stringify({ from, to, promotion }),
+        body: JSON.stringify({ from, to, promotion, allowFree }),
       });
       if (data.room) applyRoomUpdate(data.room as ActiveRoomPayload, 'move');
     } catch (err) {
