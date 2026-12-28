@@ -125,16 +125,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   }, [fetchAuthStatus]);
 
   const fetchOverview = useCallback(async (tok: string) => {
-    const res = await fetch('/api/admin/overview', {
-      headers: { Authorization: `Bearer ${tok}` },
-    });
-    if (res.status === 401) {
-      setToken(null);
-      setOverview(null);
-      return;
-    }
-    if (res.ok) {
-      setOverview((await res.json()) as AdminOverview);
+    try {
+      const res = await fetch('/api/admin/overview', {
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      if (res.status === 401) {
+        setToken(null);
+        setOverview(null);
+        return;
+      }
+      if (res.ok) {
+        setOverview((await res.json()) as AdminOverview);
+      }
+    } catch {
+      // Ignore transient network errors during background polling
     }
   }, []);
 

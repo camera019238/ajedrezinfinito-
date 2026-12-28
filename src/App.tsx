@@ -3,6 +3,7 @@ import {
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   Copy,
   Download,
   FlipVertical2,
@@ -25,11 +26,15 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AnalysisEngine,
   CLASSIFICATION_META,
+  buildGameReviewReport,
+  evaluatePosition,
   formatEval,
-  quickAnalyzeMoveSeries,
+  getInitialNonPawnMaterial,
+  reviewSingleMoveDetailed,
 } from './chess/analysis.ts';
 import {
   cloneGameState,
+  cloneStateWithoutHistory,
   createStandardState,
   exportPgn,
   getCapturedPieces,
@@ -44,9 +49,12 @@ import type {
   Arrow,
   Color,
   Coord,
+  GameReviewReport,
   GameState,
   MoveClassification,
   PieceType,
+  ReviewDepth,
+  ReviewMoveDetail,
   VisualSettings,
 } from './chess/types.ts';
 import { DEFAULT_VISUAL_SETTINGS } from './chess/types.ts';
@@ -54,11 +62,12 @@ import { AdminDashboardView } from './components/AdminDashboardView.tsx';
 import { BoardEditorView } from './components/BoardEditorView.tsx';
 import { ChessBoard } from './components/ChessBoard.tsx';
 import { EvalSparkline } from './components/EvalSparkline.tsx';
+import { GameReviewView } from './components/GameReviewView.tsx';
 import type { WsPacketLog } from './components/MultiplayerView.tsx';
 import { MultiplayerView } from './components/MultiplayerView.tsx';
 import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 
-type AppTab = 'play' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
+type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
 
 interface SavedGame {
@@ -121,9 +130,13 @@ export default function App() {
   const [reviewEvals, setReviewEvals] = useState<number[]>([]);
   const [reviewClasses, setReviewClasses] = useState<MoveClassification[]>([]);
   const [reviewAccuracy, setReviewAccuracy] = useState<{ w: number; b: number } | null>(null);
+  const [reviewReport, setReviewReport] = useState<GameReviewReport | null>(null);
+  const [reviewDepth, setReviewDepth] = useState<ReviewDepth>('standard');
   const [reviewing, setReviewing] = useState(false);
+  const [reviewProgress, setReviewProgress] = useState<{ done: number; total: number } | null>(null);
   const engineRef = useRef<AnalysisEngine>(new AnalysisEngine());
   const analysisTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reviewCancelRef = useRef(false);
 
   // History archive
   const [savedGames, setSavedGames] = useState<SavedGame[]>(loadSavedGames);
@@ -132,6 +145,7 @@ export default function App() {
   const [maxBoardDimension, setMaxBoardDimension] = useState(12);
   const [pendingMpSetup, setPendingMpSetup] = useState<{ fen: string; rows: number; cols: number } | null>(null);
   const [wsPackets, setWsPackets] = useState<WsPacketLog[]>([]);
+  const wsPacketsRef = useRef<WsPacketLog[]>([]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -151,15 +165,23 @@ export default function App() {
 
   // Automatic Dark Mode sync with prefers-color-scheme
   useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const apply = () => {
-      const shouldDark =
-        settings.themeMode === 'dark' || (settings.themeMode === 'auto' && mq.matches);
-      document.documentElement.classList.toggle('dark', shouldDark);
-    };
-    apply();
-    mq.addEventListener('change', apply);
-    return () => mq.removeEventListener('change', apply);
+    try {
+      const mq = typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+      const apply = () => {
+        const shouldDark =
+          settings.themeMode === 'dark' || (settings.themeMode === 'auto' && Boolean(mq?.matches));
+        document.documentElement.classList.toggle('dark', shouldDark);
+      };
+      apply();
+      if (mq && typeof mq.addEventListener === 'function') {
+        mq.addEventListener('change', apply);
+        return () => mq.removeEventListener('change', apply);
+      }
+    } catch {
+      document.documentElement.classList.toggle('dark', settings.themeMode === 'dark');
+    }
   }, [settings.themeMode]);
 
   // Fetch initial public server config
@@ -174,14 +196,19 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  // Compute displayed GameState for viewPly
+  // Compute displayed GameState for viewPly safely
   const displayedState = useMemo(() => {
     if (viewPly >= liveState.history.length) return liveState;
     if (viewPly <= 0) return cloneGameState(initialState);
-    const snap = liveState.history[viewPly - 1];
-    const parsed = parseFen(snap.fen, liveState.rows, liveState.cols);
-    parsed.history = liveState.history.slice(0, viewPly);
-    return parsed;
+    try {
+      const snap = liveState.history[viewPly - 1];
+      if (!snap?.fen) return liveState;
+      const parsed = parseFen(snap.fen, liveState.rows, liveState.cols);
+      parsed.history = liveState.history.slice(0, viewPly);
+      return parsed;
+    } catch {
+      return liveState;
+    }
   }, [liveState, initialState, viewPly]);
 
   const updateSettings = useCallback((patch: Partial<VisualSettings>) => {
@@ -302,28 +329,33 @@ export default function App() {
     const bot = BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[2];
     setBotThinking(true);
     const timer = setTimeout(() => {
-      const botEngine = new AnalysisEngine();
-      const pick = botEngine.pickBotMove(liveState, bot.depth, bot.randomness);
-      setBotThinking(false);
-      if (pick) {
-        const res = makeMove(liveState, pick.move.from, pick.move.to, pick.move.promotion);
-        if (res) {
-          setLiveState(res.state);
-          setViewPly(res.state.history.length);
-          triggerMoveSound(
-            res.state,
-            Boolean(res.move.captured),
-            Boolean(res.move.isCastling),
-            Boolean(res.move.promotion),
-          );
-          if (
-            res.state.status === 'checkmate' ||
-            res.state.status === 'stalemate' ||
-            res.state.status.startsWith('draw')
-          ) {
-            archiveCurrentGame(res.state, initialState);
+      try {
+        const botEngine = new AnalysisEngine();
+        const pick = botEngine.pickBotMove(liveState, bot.depth, bot.randomness);
+        setBotThinking(false);
+        if (pick) {
+          const res = makeMove(liveState, pick.move.from, pick.move.to, pick.move.promotion);
+          if (res) {
+            setLiveState(res.state);
+            setViewPly(res.state.history.length);
+            triggerMoveSound(
+              res.state,
+              Boolean(res.move.captured),
+              Boolean(res.move.isCastling),
+              Boolean(res.move.promotion),
+            );
+            if (
+              res.state.status === 'checkmate' ||
+              res.state.status === 'stalemate' ||
+              res.state.status.startsWith('draw')
+            ) {
+              archiveCurrentGame(res.state, initialState);
+            }
           }
         }
+      } catch (err) {
+        console.error('Error en el motor:', err);
+        setBotThinking(false);
       }
     }, bot.delayMs);
 
@@ -343,7 +375,7 @@ export default function App() {
     initialState,
   ]);
 
-  // Infinite Depth-Iterative Analysis Loop (non-blocking time-sliced)
+  // Infinite Depth-Iterative Analysis Loop (strictly time-sliced & safe)
   useEffect(() => {
     const shouldRun =
       analysisRunning && (activeTab === 'analysis' || activeTab === 'play');
@@ -357,27 +389,34 @@ export default function App() {
     engine.startSession();
     let cancelled = false;
     let currentDepth = 1;
-    const maxCap = displayedState.rows * displayedState.cols > 64 ? 4 : 8;
+    const isLargeBoard = displayedState.rows * displayedState.cols > 64;
+    const maxCap = isLargeBoard ? 3 : 6;
 
     const step = () => {
       if (cancelled) return;
-      const snap = engine.analyzeDepth(
-        displayedState,
-        currentDepth,
-        3,
-        currentDepth <= 3 ? 28000 : 75000,
-      );
-      if (cancelled) return;
-      setAnalysisSnap({ ...snap, isRunning: currentDepth < maxCap });
+      try {
+        const snap = engine.analyzeDepth(
+          displayedState,
+          currentDepth,
+          3,
+          isLargeBoard ? 6000 : currentDepth <= 3 ? 12000 : 18000,
+          isLargeBoard ? 65 : 85,
+        );
+        if (cancelled) return;
+        setAnalysisSnap({ ...snap, isRunning: currentDepth < maxCap });
 
-      if (snap.mate !== null || currentDepth >= maxCap) {
-        return;
+        if (snap.mate !== null || currentDepth >= maxCap) {
+          return;
+        }
+        currentDepth++;
+        analysisTimerRef.current = setTimeout(step, 80);
+      } catch (err) {
+        console.error('Error en análisis:', err);
+        setAnalysisRunning(false);
       }
-      currentDepth++;
-      analysisTimerRef.current = setTimeout(step, 45);
     };
 
-    analysisTimerRef.current = setTimeout(step, 30);
+    analysisTimerRef.current = setTimeout(step, 60);
 
     return () => {
       cancelled = true;
@@ -392,6 +431,8 @@ export default function App() {
     if (tab === 'analysis') {
       setPlayMode('analysis');
       setAnalysisRunning(true);
+    } else if (tab === 'admin') {
+      setWsPackets([...wsPacketsRef.current]);
     }
   };
 
@@ -407,6 +448,10 @@ export default function App() {
       setReviewEvals([]);
       setReviewClasses([]);
       setReviewAccuracy(null);
+      setReviewReport(null);
+      reviewCancelRef.current = true;
+      setReviewing(false);
+      setReviewProgress(null);
       if (modeOverride) setPlayMode(modeOverride);
       if (modeOverride === 'analysis') setAnalysisRunning(true);
       if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
@@ -431,24 +476,109 @@ export default function App() {
     setAnalysisSnap(null);
   };
 
-  const runFullGameReview = () => {
-    if (liveState.history.length === 0) {
-      showToast('Juega algunas jugadas antes de revisar la partida.');
-      return;
-    }
-    setReviewing(true);
-    setTimeout(() => {
-      const res = quickAnalyzeMoveSeries(
-        initialState,
-        liveState.history.map((h) => h.move),
-      );
-      setReviewEvals(res.evals);
-      setReviewClasses(res.classifications);
-      setReviewAccuracy({ w: res.whiteAccuracy, b: res.blackAccuracy });
-      setReviewing(false);
-      showToast('Revisión completa lista.');
-    }, 30);
-  };
+  const cancelGameReview = useCallback(() => {
+    reviewCancelRef.current = true;
+    setReviewing(false);
+    setReviewProgress(null);
+  }, []);
+
+  const runFullGameReview = useCallback(
+    (
+      depthOverride?: ReviewDepth,
+      initOverride?: GameState,
+      finalOverride?: GameState,
+    ) => {
+      const targetInit = initOverride ?? initialState;
+      const targetFinal = finalOverride ?? liveState;
+      const depth = depthOverride ?? reviewDepth;
+
+      if (targetFinal.history.length === 0) {
+        showToast('Juega algunas jugadas antes de revisar la partida.');
+        return;
+      }
+
+      reviewCancelRef.current = false;
+      setReviewing(true);
+      setAnalysisRunning(false);
+      const moves = targetFinal.history.map((h) => h.move);
+      const sim = cloneStateWithoutHistory(targetInit);
+      const initMaterial = getInitialNonPawnMaterial(sim);
+      const initEval = evaluatePosition(sim);
+      const engine = new AnalysisEngine();
+      const evals: number[] = [initEval];
+      const classes: MoveClassification[] = [];
+      const details: ReviewMoveDetail[] = [];
+      let idx = 0;
+
+      setReviewProgress({ done: 0, total: moves.length });
+      setReviewReport(null);
+
+      const processNext = () => {
+        if (reviewCancelRef.current) return;
+        if (idx >= moves.length) {
+          const finalReport = buildGameReviewReport(
+            details,
+            initEval,
+            depth,
+            targetInit.rows,
+            targetInit.cols,
+            true,
+          );
+          setReviewReport(finalReport);
+          setReviewEvals(evals);
+          setReviewClasses(classes);
+          setReviewAccuracy({
+            w: finalReport.whiteAccuracy,
+            b: finalReport.blackAccuracy,
+          });
+          setReviewing(false);
+          setReviewProgress(null);
+          showToast('Revisión detallada lista.');
+          return;
+        }
+
+        try {
+          const detail = reviewSingleMoveDetailed(
+            engine,
+            sim,
+            moves[idx],
+            idx + 1,
+            initMaterial,
+            depth,
+          );
+          details.push(detail);
+          evals.push(detail.evalAfter);
+          classes.push(detail.classification);
+        } catch {
+          // Keep moving safely if any single move fails review
+        }
+
+        idx++;
+        setReviewProgress({ done: idx, total: moves.length });
+        if (idx % 2 === 0 || idx === moves.length) {
+          const partial = buildGameReviewReport(
+            details,
+            initEval,
+            depth,
+            targetInit.rows,
+            targetInit.cols,
+            false,
+          );
+          setReviewReport(partial);
+          setReviewEvals([...evals]);
+          setReviewClasses([...classes]);
+          setReviewAccuracy({
+            w: partial.whiteAccuracy,
+            b: partial.blackAccuracy,
+          });
+        }
+        setTimeout(processNext, 12);
+      };
+
+      setTimeout(processNext, 16);
+    },
+    [initialState, liveState, reviewDepth, showToast],
+  );
 
   // Keyboard shortcuts for Chromebook
   useEffect(() => {
@@ -456,13 +586,13 @@ export default function App() {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) {
         return;
       }
-      if (activeTab !== 'play' && activeTab !== 'analysis') return;
+      if (activeTab !== 'play' && activeTab !== 'analysis' && activeTab !== 'review') return;
       if (e.key === 'ArrowLeft') setViewPly((p) => Math.max(0, p - 1));
       else if (e.key === 'ArrowRight') setViewPly((p) => Math.min(liveState.history.length, p + 1));
       else if (e.key === 'Home') setViewPly(0);
       else if (e.key === 'End') setViewPly(liveState.history.length);
       else if (e.key.toLowerCase() === 'f') setFlipped((f) => !f);
-      else if (e.key === ' ') {
+      else if (e.key === ' ' && activeTab !== 'review') {
         e.preventDefault();
         setAnalysisRunning((r) => !r);
       }
@@ -509,12 +639,13 @@ export default function App() {
   const currentEvalMate = analysisSnap?.mate ?? null;
 
   const isPlayOrAnalysis = activeTab === 'play' || activeTab === 'analysis';
-  const navItems: { id: AppTab; label: string; Icon: React.ComponentType<{ className?: string }> }[] = [
-    { id: 'play', label: 'Jugar', Icon: Swords },
-    { id: 'analysis', label: 'Análisis', Icon: Microscope },
-    { id: 'customize', label: 'Personalizar', Icon: SlidersHorizontal },
-    { id: 'multiplayer', label: 'En vivo', Icon: Users },
-    { id: 'admin', label: 'Admin', Icon: Shield },
+  const navItems: { id: AppTab; label: string; mobileLabel: string; Icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'play', label: 'Jugar', mobileLabel: 'Jugar', Icon: Swords },
+    { id: 'review', label: 'Revisión', mobileLabel: 'Revisión', Icon: ClipboardCheck },
+    { id: 'analysis', label: 'Análisis', mobileLabel: 'Análisis', Icon: Microscope },
+    { id: 'customize', label: 'Personalizar', mobileLabel: 'Ajustes', Icon: SlidersHorizontal },
+    { id: 'multiplayer', label: 'En vivo', mobileLabel: 'En vivo', Icon: Users },
+    { id: 'admin', label: 'Admin', mobileLabel: 'Admin', Icon: Shield },
   ];
 
   return (
@@ -832,14 +963,25 @@ export default function App() {
 
                 {/* Game Review & Advantage Graph */}
                 <div className="pt-2 border-t border-black/8 dark:border-white/8 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <button
-                      onClick={runFullGameReview}
-                      disabled={reviewing || liveState.history.length === 0}
+                      onClick={() => {
+                        setActiveTab('review');
+                        if (!reviewing && !reviewReport && liveState.history.length > 0) {
+                          runFullGameReview(reviewDepth);
+                        }
+                      }}
+                      disabled={liveState.history.length === 0 && !reviewReport}
                       className="min-h-[36px] px-3 rounded-lg border border-black/15 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40 text-xs font-medium flex items-center gap-1.5"
                     >
                       <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                      {reviewing ? 'Calculando…' : 'Revisar partida'}
+                      {reviewing
+                        ? reviewProgress
+                          ? `Revisando (${reviewProgress.done}/${reviewProgress.total})`
+                          : 'Revisando…'
+                        : reviewReport
+                          ? 'Ver revisión'
+                          : 'Revisar partida'}
                     </button>
                     {reviewAccuracy && (
                       <div className="text-[11px] font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
@@ -992,6 +1134,46 @@ export default function App() {
           </div>
         )}
 
+        {/* Dedicated Game Review Tab */}
+        {activeTab === 'review' && (
+          <GameReviewView
+            settings={settings}
+            initialState={initialState}
+            liveState={liveState}
+            viewPly={viewPly}
+            onChangePly={(p) => setViewPly(Math.max(0, Math.min(liveState.history.length, p)))}
+            report={reviewReport}
+            reviewing={reviewing}
+            reviewProgress={reviewProgress}
+            reviewDepth={reviewDepth}
+            onChangeDepth={setReviewDepth}
+            onStartReview={(d) => runFullGameReview(d)}
+            onCancelReview={cancelGameReview}
+            savedGames={savedGames}
+            onLoadGame={(initSt, finalSt, autoReview) => {
+              reviewCancelRef.current = true;
+              setReviewing(false);
+              setReviewProgress(null);
+              setInitialState(cloneGameState(initSt));
+              setLiveState(cloneGameState(finalSt));
+              setViewPly(0);
+              setReviewReport(null);
+              setReviewEvals([]);
+              setReviewClasses([]);
+              setReviewAccuracy(null);
+              if (autoReview && finalSt.history.length > 0) {
+                setTimeout(() => runFullGameReview(reviewDepth, initSt, finalSt), 30);
+              }
+            }}
+            onOpenAnalysis={(st) => {
+              startNewStandardGame(st, 'analysis');
+              setActiveTab('analysis');
+            }}
+            onGoPlay={() => setActiveTab('play')}
+            onToast={showToast}
+          />
+        )}
+
         {/* Customize Tab: Board Dimensions/Editor + Visual/Audio Settings */}
         {activeTab === 'customize' && (
           <div className="space-y-5">
@@ -1058,7 +1240,9 @@ export default function App() {
               setActiveTab('analysis');
             }}
             onAnnouncement={(msg) => setAnnouncement(msg)}
-            onWsPacket={(pkt) => setWsPackets((prev) => [pkt, ...prev].slice(0, 60))}
+            onWsPacket={(pkt) => {
+              wsPacketsRef.current = [pkt, ...wsPacketsRef.current].slice(0, 60);
+            }}
             onRemoteConfig={(cfg) => {
               if (typeof cfg.maxBoardDimension === 'number') setMaxBoardDimension(cfg.maxBoardDimension);
               if (typeof cfg.announcement === 'string' && cfg.announcement) setAnnouncement(cfg.announcement);
@@ -1083,7 +1267,10 @@ export default function App() {
               }
             }}
             onSettingsChange={updateSettings}
-            onClearPackets={() => setWsPackets([])}
+            onClearPackets={() => {
+              wsPacketsRef.current = [];
+              setWsPackets([]);
+            }}
           />
         )}
       </main>
@@ -1091,20 +1278,20 @@ export default function App() {
       {/* Mobile Bottom Navigation Bar (Thumb-friendly >=44px targets) */}
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-t border-black/10 dark:border-white/10 grid grid-cols-5 pb-safe"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-t border-black/10 dark:border-white/10 grid grid-cols-6 pb-safe"
       >
-        {navItems.map(({ id, label, Icon }) => {
+        {navItems.map(({ id, mobileLabel, Icon }) => {
           const active = activeTab === id;
           return (
             <button
               key={id}
               onClick={() => switchTab(id)}
-              className={`min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+              className={`min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors px-0.5 ${
                 active ? 'text-emerald-700 dark:text-emerald-400' : 'text-neutral-500 dark:text-neutral-400'
               }`}
             >
-              <Icon className="w-5 h-5" />
-              <span className="truncate">{label}</span>
+              <Icon className="w-4.5 h-4.5" />
+              <span className="truncate max-w-full">{mobileLabel}</span>
             </button>
           );
         })}

@@ -138,32 +138,54 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
       setErrorMsg('Sin conexión con el servidor en tiempo real.');
       return;
     }
-    const raw = JSON.stringify(payload);
-    ws.send(raw);
-    onWsPacket?.({
-      id: `${Date.now()}-${Math.random()}`,
-      dir: 'out',
-      type: String(payload.type || 'unknown'),
-      preview: raw.slice(0, 120),
-      timestamp: Date.now(),
-    });
+    try {
+      const raw = JSON.stringify(payload);
+      ws.send(raw);
+      onWsPacket?.({
+        id: `${Date.now()}-${Math.random()}`,
+        dir: 'out',
+        type: String(payload.type || 'unknown'),
+        preview: raw.slice(0, 120),
+        timestamp: Date.now(),
+      });
+    } catch {
+      setErrorMsg('No se pudo enviar el mensaje. Reconectando…');
+    }
   };
 
   useEffect(() => {
     let closed = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryDelayMs = 1500;
 
     const connect = () => {
       if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws`;
-      const ws = new WebSocket(url);
-      wsRef.current = ws;
+      let ws: WebSocket;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const url = `${proto}//${window.location.host}/ws`;
+        ws = new WebSocket(url);
+        wsRef.current = ws;
+      } catch {
+        setConnected(false);
+        reconnectTimer = setTimeout(connect, retryDelayMs);
+        retryDelayMs = Math.min(10000, retryDelayMs * 1.6);
+        return;
+      }
 
       ws.onopen = () => {
+        retryDelayMs = 1500;
         setConnected(true);
         setErrorMsg(null);
-        ws.send(JSON.stringify({ type: 'lobby:list' }));
+        try {
+          ws.send(JSON.stringify({ type: 'lobby:list' }));
+        } catch {
+          // ignore send errors on open race
+        }
+      };
+
+      ws.onerror = () => {
+        setConnected(false);
       };
 
       ws.onmessage = (ev) => {
@@ -182,74 +204,84 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
           timestamp: Date.now(),
         });
 
-        if (type === 'connected') {
-          if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
-          if (data.config && typeof data.config === 'object') {
-            onRemoteConfig?.(data.config as Record<string, unknown>);
-          }
-        } else if (type === 'lobby:update') {
-          setLobbyRooms((data.rooms as RoomSummary[]) || []);
-          if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
-        } else if (type === 'room:joined') {
-          const room = data.room as ActiveRoomPayload;
-          setMyRole(data.role as Color | 'spectator');
-          setActiveRoom(room);
-          roomRef.current = room;
-          syncedAtRef.current = Date.now();
-          setErrorMsg(null);
-          if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
-        } else if (type === 'room:state' || type === 'room:rematched') {
-          const room = data.room as ActiveRoomPayload;
-          setActiveRoom(room);
-          roomRef.current = room;
-          syncedAtRef.current = Date.now();
-          if (type === 'room:rematched' && room.whitePlayer && room.blackPlayer) {
-            if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
-          }
-        } else if (type === 'room:move_applied') {
-          const room = data.room as ActiveRoomPayload;
-          setActiveRoom(room);
-          roomRef.current = room;
-          syncedAtRef.current = Date.now();
-          const last = room.state.history[room.state.history.length - 1];
-          if (settings.soundEnabled && last) {
-            if (room.state.status === 'checkmate' || room.state.status === 'stalemate' || room.state.status.startsWith('draw')) {
-              soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
-            } else if (room.state.status === 'check') {
-              soundEngine.play('check', settings.soundPack, settings.soundVolume);
-            } else if (last.move.isCastling) {
-              soundEngine.play('castle', settings.soundPack, settings.soundVolume);
-            } else if (last.move.captured) {
-              soundEngine.play('capture', settings.soundPack, settings.soundVolume);
-            } else {
-              soundEngine.play('move', settings.soundPack, settings.soundVolume);
+        try {
+          if (type === 'connected') {
+            if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
+            if (data.config && typeof data.config === 'object') {
+              onRemoteConfig?.(data.config as Record<string, unknown>);
             }
+          } else if (type === 'lobby:update') {
+            setLobbyRooms(Array.isArray(data.rooms) ? (data.rooms as RoomSummary[]) : []);
+            if (typeof data.onlineCount === 'number') setOnlineCount(data.onlineCount);
+          } else if (type === 'room:joined') {
+            const room = data.room as ActiveRoomPayload;
+            if (!room?.state?.board) return;
+            setMyRole(data.role as Color | 'spectator');
+            setActiveRoom(room);
+            roomRef.current = room;
+            syncedAtRef.current = Date.now();
+            setErrorMsg(null);
+            if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
+          } else if (type === 'room:state' || type === 'room:rematched') {
+            const room = data.room as ActiveRoomPayload;
+            if (!room?.state?.board) return;
+            setActiveRoom(room);
+            roomRef.current = room;
+            syncedAtRef.current = Date.now();
+            if (type === 'room:rematched' && room.whitePlayer && room.blackPlayer) {
+              if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
+            }
+          } else if (type === 'room:move_applied') {
+            const room = data.room as ActiveRoomPayload;
+            if (!room?.state?.board) return;
+            setActiveRoom(room);
+            roomRef.current = room;
+            syncedAtRef.current = Date.now();
+            const history = Array.isArray(room.state.history) ? room.state.history : [];
+            const last = history[history.length - 1];
+            if (settings.soundEnabled && last) {
+              if (room.state.status === 'checkmate' || room.state.status === 'stalemate' || room.state.status.startsWith('draw')) {
+                soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+              } else if (room.state.status === 'check') {
+                soundEngine.play('check', settings.soundPack, settings.soundVolume);
+              } else if (last.move.isCastling) {
+                soundEngine.play('castle', settings.soundPack, settings.soundVolume);
+              } else if (last.move.captured) {
+                soundEngine.play('capture', settings.soundPack, settings.soundVolume);
+              } else {
+                soundEngine.play('move', settings.soundPack, settings.soundVolume);
+              }
+            }
+          } else if (type === 'room:chat_msg') {
+            const msg = data.message as RoomChatMsg;
+            if (!msg) return;
+            setActiveRoom((prev) => (prev ? { ...prev, chat: [...prev.chat, msg] } : null));
+            if (settings.soundEnabled && msg.color !== 'system') {
+              soundEngine.play('notify', settings.soundPack, settings.soundVolume * 0.5);
+            }
+          } else if (type === 'room:closed') {
+            setActiveRoom(null);
+            roomRef.current = null;
+            setErrorMsg(String(data.reason || 'Sala cerrada.'));
+          } else if (type === 'system:announcement') {
+            onAnnouncement?.(String(data.message || ''));
+          } else if (type === 'config:update') {
+            if (data.config && typeof data.config === 'object') {
+              onRemoteConfig?.(data.config as Record<string, unknown>);
+            }
+          } else if (type === 'error') {
+            setErrorMsg(String(data.message || 'Error del servidor.'));
           }
-        } else if (type === 'room:chat_msg') {
-          const msg = data.message as RoomChatMsg;
-          setActiveRoom((prev) => (prev ? { ...prev, chat: [...prev.chat, msg] } : null));
-          if (settings.soundEnabled && msg.color !== 'system') {
-            soundEngine.play('notify', settings.soundPack, settings.soundVolume * 0.5);
-          }
-        } else if (type === 'room:closed') {
-          setActiveRoom(null);
-          roomRef.current = null;
-          setErrorMsg(String(data.reason || 'Sala cerrada.'));
-        } else if (type === 'system:announcement') {
-          onAnnouncement?.(String(data.message || ''));
-        } else if (type === 'config:update') {
-          if (data.config && typeof data.config === 'object') {
-            onRemoteConfig?.(data.config as Record<string, unknown>);
-          }
-        } else if (type === 'error') {
-          setErrorMsg(String(data.message || 'Error del servidor.'));
+        } catch {
+          // Ignore malformed event payloads safely
         }
       };
 
       ws.onclose = () => {
         setConnected(false);
         if (!closed) {
-          reconnectTimer = setTimeout(connect, 2000);
+          reconnectTimer = setTimeout(connect, retryDelayMs);
+          retryDelayMs = Math.min(10000, retryDelayMs * 1.6);
         }
       };
     };
@@ -258,7 +290,11 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
     return () => {
       closed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      wsRef.current?.close();
+      try {
+        wsRef.current?.close();
+      } catch {
+        // ignore
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

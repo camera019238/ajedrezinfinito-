@@ -104,12 +104,27 @@
   }
 }
 
+@keyframes capturedFade {
+  0% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(0.58);
+    opacity: 0;
+  }
+}
+
 .anim-check-pulse {
   animation: checkPulse 1.3s ease-in-out infinite;
 }
 
 .anim-capture-burst {
   animation: captureBurst var(--chess-anim-ms, 280ms) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-captured-fade {
+  animation: capturedFade var(--chess-anim-ms, 200ms) cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .anim-piece-pop {
@@ -123,6 +138,7 @@
 @media (prefers-reduced-motion: reduce) {
   .anim-check-pulse,
   .anim-capture-burst,
+  .anim-captured-fade,
   .anim-piece-pop {
     animation: none !important;
   }

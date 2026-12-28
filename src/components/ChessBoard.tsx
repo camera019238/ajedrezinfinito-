@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FILES, findKing, getLegalMoves, isKingInCheck } from '../chess/engine.ts';
 import type {
   Arrow,
@@ -7,11 +7,79 @@ import type {
   GameState,
   Move,
   Piece,
+  PieceSetId,
   PieceType,
   VisualSettings,
 } from '../chess/types.ts';
 import { BOARD_THEMES } from '../chess/types.ts';
 import { ChessPiece } from './ChessPiece.tsx';
+
+interface SlidingGhostProps {
+  piece: Piece;
+  fromDr: number;
+  fromDc: number;
+  toDr: number;
+  toDc: number;
+  rows: number;
+  cols: number;
+  durationMs: number;
+  pieceSet: PieceSetId;
+}
+
+const SlidingGhost: React.FC<SlidingGhostProps> = ({
+  piece,
+  fromDr,
+  fromDc,
+  toDr,
+  toDc,
+  rows,
+  cols,
+  durationMs,
+  pieceSet,
+}) => {
+  const elRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = elRef.current;
+    if (!el || typeof el.animate !== 'function') return;
+    const fromTransform = `translate3d(${fromDc * 100}%, ${fromDr * 100}%, 0)`;
+    const toTransform = `translate3d(${toDc * 100}%, ${toDr * 100}%, 0)`;
+    const anim = el.animate(
+      [
+        { transform: fromTransform },
+        { transform: toTransform },
+      ],
+      {
+        duration: Math.max(40, durationMs),
+        easing: 'cubic-bezier(0.18, 0.88, 0.25, 1)',
+        fill: 'forwards',
+      },
+    );
+    return () => {
+      try {
+        anim.cancel();
+      } catch {
+        // ignore
+      }
+    };
+  }, [fromDr, fromDc, toDr, toDc, durationMs]);
+
+  return (
+    <div
+      ref={elRef}
+      className="absolute top-0 left-0 pointer-events-none z-25 flex items-center justify-center will-change-transform"
+      style={{
+        width: `${100 / cols}%`,
+        height: `${100 / rows}%`,
+        transform: `translate3d(${toDc * 100}%, ${toDr * 100}%, 0)`,
+      }}
+    >
+      <div className="w-[86%] h-[86%]">
+        <ChessPiece type={piece.type} color={piece.color} pieceSet={pieceSet} />
+      </div>
+    </div>
+  );
+};
 
 interface ChessBoardProps {
   state: GameState;
@@ -30,6 +98,7 @@ interface ChessBoardProps {
   drawMode?: boolean;
   evalCp?: number;
   evalMate?: number | null;
+  moveBadge?: { coord: Coord; symbol: string; bg: string; title?: string } | null;
 }
 
 export const ChessBoard: React.FC<ChessBoardProps> = ({
@@ -49,13 +118,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   drawMode = false,
   evalCp = 0,
   evalMate = null,
+  moveBadge = null,
 }) => {
   const { rows, cols, board, turn } = state;
   const boardRef = useRef<HTMLDivElement | null>(null);
 
   const [selected, setSelected] = useState<Coord | null>(null);
   const [draggingFrom, setDraggingFrom] = useState<Coord | null>(null);
-  const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
+  const [dragBoardSize, setDragBoardSize] = useState<{ width: number; height: number } | null>(null);
   const [hoverCoord, setHoverCoord] = useState<Coord | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{
     from: Coord;
@@ -65,22 +135,219 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const [rightDragStart, setRightDragStart] = useState<Coord | null>(null);
   const [highlights, setHighlights] = useState<Record<string, string>>({});
   const [captureBurstKey, setCaptureBurstKey] = useState<string | null>(null);
-  const prevHistoryLenRef = useRef(state.history.length);
+  const [slidingPieces, setSlidingPieces] = useState<
+    {
+      id: string;
+      piece: Piece;
+      from: Coord;
+      to: Coord;
+    }[]
+  >([]);
+  const [fadingCapture, setFadingCapture] = useState<{
+    id: string;
+    piece: Piece;
+    at: Coord;
+  } | null>(null);
 
-  // Trigger capture burst when a capture happens
+  const prevHistoryLenRef = useRef(state.history.length);
+  const prevBoardRef = useRef<(Piece | null)[][]>(state.board);
+  const prevDimsRef = useRef({ rows, cols });
+  const lastDraggedMoveKeyRef = useRef<string | null>(null);
+  const dragGhostRef = useRef<HTMLDivElement | null>(null);
+  const dragStartClientRef = useRef<{ x: number; y: number } | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragPointRef = useRef<{ x: number; y: number } | null>(null);
+  const slideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Reset transient selection/drag state if dimensions or editor mode change
   React.useEffect(() => {
-    if (state.history.length > prevHistoryLenRef.current) {
-      const last = state.history[state.history.length - 1];
-      if (last?.move.captured && settings.showCaptureBurst) {
-        const key = `${last.move.to.r}-${last.move.to.c}-${state.history.length}`;
-        setCaptureBurstKey(key);
-        const timer = setTimeout(() => setCaptureBurstKey(null), settings.animationMs + 220);
-        prevHistoryLenRef.current = state.history.length;
-        return () => clearTimeout(timer);
+    setSelected(null);
+    setDraggingFrom(null);
+    setDragBoardSize(null);
+    setHoverCoord(null);
+    setPendingPromotion(null);
+    setRightDragStart(null);
+    setHighlights({});
+    setSlidingPieces([]);
+    setFadingCapture(null);
+    prevBoardRef.current = state.board;
+    prevDimsRef.current = { rows, cols };
+  }, [rows, cols, editorMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Cleanup timers on unmount
+  React.useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+      if (slideTimerRef.current !== null) clearTimeout(slideTimerRef.current);
+    };
+  }, []);
+
+  // Position ghost immediately on drag start before first paint
+  useLayoutEffect(() => {
+    const ghost = dragGhostRef.current;
+    const pt = dragStartClientRef.current;
+    if (ghost && pt) {
+      ghost.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0) translate(-50%, -50%) scale(1.12)`;
+    }
+  }, [draggingFrom, dragBoardSize]);
+
+  // Global safety cleanup so a dragged piece can never get stuck floating
+  React.useEffect(() => {
+    if (!draggingFrom && !rightDragStart) return;
+    const clearDrag = () => {
+      setDraggingFrom(null);
+      setDragBoardSize(null);
+      setHoverCoord(null);
+      setRightDragStart(null);
+      dragStartClientRef.current = null;
+    };
+    window.addEventListener('blur', clearDrag);
+    window.addEventListener('pointercancel', clearDrag);
+    return () => {
+      window.removeEventListener('blur', clearDrag);
+      window.removeEventListener('pointercancel', clearDrag);
+    };
+  }, [draggingFrom, rightDragStart]);
+
+  // Instant GPU Web Animations API sliding (zero rAF hesitation!)
+  useLayoutEffect(() => {
+    const prevLen = prevHistoryLenRef.current;
+    const prevBoard = prevBoardRef.current;
+    const sameDims = prevDimsRef.current.rows === rows && prevDimsRef.current.cols === cols;
+    const currLen = state.history.length;
+
+    prevHistoryLenRef.current = currLen;
+    prevBoardRef.current = state.board;
+    prevDimsRef.current = { rows, cols };
+
+    if (editorMode || !sameDims) return;
+
+    const animMs = settings.animationMs;
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const lastEntry = currLen > 0 ? state.history[currLen - 1] : null;
+
+    if (currLen > prevLen && lastEntry?.move.captured && settings.showCaptureBurst) {
+      const key = `${lastEntry.move.to.r}-${lastEntry.move.to.c}-${currLen}`;
+      setCaptureBurstKey(key);
+      setTimeout(() => {
+        setCaptureBurstKey((prev) => (prev === key ? null : prev));
+      }, Math.max(160, animMs + 200));
+    }
+
+    if (animMs <= 0 || prefersReduced) {
+      setSlidingPieces([]);
+      setFadingCapture(null);
+      return;
+    }
+
+    const anims: { id: string; piece: Piece; from: Coord; to: Coord }[] = [];
+    let fadeCap: { id: string; piece: Piece; at: Coord } | null = null;
+    const stamp = `${currLen}-${Date.now()}`;
+
+    if (currLen === prevLen + 1 && lastEntry) {
+      const m = lastEntry.move;
+      const moveKey = `${m.from.r},${m.from.c}->${m.to.r},${m.to.c}`;
+      const wasDragged = lastDraggedMoveKeyRef.current === moveKey;
+      lastDraggedMoveKeyRef.current = null;
+
+      const destPiece =
+        state.board[m.to.r]?.[m.to.c] ??
+        (m.promotion ? { type: m.promotion, color: m.piece.color } : m.piece);
+
+      if (!wasDragged) {
+        anims.push({
+          id: `main-${stamp}`,
+          piece: destPiece,
+          from: m.from,
+          to: m.to,
+        });
+      }
+
+      if (m.captured) {
+        const capAt = m.isEnPassant ? { r: m.from.r, c: m.to.c } : m.to;
+        fadeCap = {
+          id: `cap-${stamp}`,
+          piece: m.captured,
+          at: capAt,
+        };
+      }
+
+      if (m.isCastling) {
+        const rowNow = state.board[m.from.r];
+        const rowPrev = prevBoard[m.from.r];
+        if (rowNow && rowPrev) {
+          let rookFromCol = -1;
+          let rookToCol = -1;
+          for (let c = 0; c < cols; c++) {
+            const pPrev = rowPrev[c];
+            const pNow = rowNow[c];
+            if (pPrev?.type === 'r' && pPrev.color === m.piece.color && (!pNow || pNow.type !== 'r' || pNow.color !== m.piece.color)) {
+              rookFromCol = c;
+            }
+            if (pNow?.type === 'r' && pNow.color === m.piece.color && (!pPrev || pPrev.type !== 'r' || pPrev.color !== m.piece.color)) {
+              rookToCol = c;
+            }
+          }
+          if (rookFromCol >= 0 && rookToCol >= 0) {
+            anims.push({
+              id: `rook-${stamp}`,
+              piece: { type: 'r', color: m.piece.color },
+              from: { r: m.from.r, c: rookFromCol },
+              to: { r: m.from.r, c: rookToCol },
+            });
+          }
+        }
+      }
+    } else if (currLen !== prevLen) {
+      const removed: { piece: Piece; coord: Coord }[] = [];
+      const added: { piece: Piece; coord: Coord }[] = [];
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const pOld = prevBoard[r]?.[c] ?? null;
+          const pNew = state.board[r]?.[c] ?? null;
+          if (pOld && (!pNew || pOld.type !== pNew.type || pOld.color !== pNew.color)) {
+            removed.push({ piece: pOld, coord: { r, c } });
+          }
+          if (pNew && (!pOld || pOld.type !== pNew.type || pOld.color !== pNew.color)) {
+            added.push({ piece: pNew, coord: { r, c } });
+          }
+        }
+      }
+      if (added.length <= 2 && removed.length <= 2) {
+        const used = new Set<number>();
+        added.forEach((a, aIdx) => {
+          const matchIdx = removed.findIndex(
+            (rem, rIdx) => !used.has(rIdx) && rem.piece.color === a.piece.color && rem.piece.type === a.piece.type,
+          );
+          if (matchIdx >= 0) {
+            used.add(matchIdx);
+            anims.push({
+              id: `step-${aIdx}-${stamp}`,
+              piece: a.piece,
+              from: removed[matchIdx].coord,
+              to: a.coord,
+            });
+          }
+        });
       }
     }
-    prevHistoryLenRef.current = state.history.length;
-  }, [state.history, settings.showCaptureBurst, settings.animationMs]);
+
+    if (anims.length === 0 && !fadeCap) return;
+
+    if (slideTimerRef.current !== null) clearTimeout(slideTimerRef.current);
+
+    setFadingCapture(fadeCap);
+    setSlidingPieces(anims);
+
+    slideTimerRef.current = setTimeout(() => {
+      setSlidingPieces([]);
+      setFadingCapture(null);
+    }, animMs + 20);
+  }, [state.board, state.history, rows, cols, editorMode, settings.animationMs, settings.showCaptureBurst]);
 
   const theme = useMemo(() => {
     if (settings.boardTheme === 'custom') {
@@ -181,6 +448,10 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent, coord: Coord) => {
+    if (coord.r < 0 || coord.r >= board.length || coord.c < 0 || coord.c >= (board[coord.r]?.length ?? 0)) {
+      return;
+    }
+
     if (e.button === 2 || drawMode) {
       e.preventDefault();
       setRightDragStart(coord);
@@ -199,7 +470,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (Object.keys(highlights).length > 0) setHighlights({});
     if (customArrows.length > 0 && onArrowsChange) onArrowsChange([]);
 
-    const piece = board[coord.r][coord.c];
+    const piece = board[coord.r]?.[coord.c] ?? null;
     const canPickPiece =
       piece &&
       piece.color === turn &&
@@ -217,21 +488,41 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (canPickPiece) {
       setSelected(coord);
       setDraggingFrom(coord);
+      dragStartClientRef.current = { x: e.clientX, y: e.clientY };
       const rect = boardRef.current?.getBoundingClientRect();
-      if (rect) {
-        setDragPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      if (rect && rect.width > 0 && rect.height > 0) {
+        setDragBoardSize({ width: rect.width, height: rect.height });
       }
-      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+      try {
+        boardRef.current?.setPointerCapture?.(e.pointerId);
+      } catch {
+        // Ignore capture errors on touch devices
+      }
     } else {
       setSelected(null);
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
-    if (draggingFrom && boardRef.current) {
-      const rect = boardRef.current.getBoundingClientRect();
-      setDragPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-      setHoverCoord(clientToCoord(e.clientX, e.clientY));
+    if (draggingFrom) {
+      // Direct GPU transform via ref + rAF: zero React re-renders per pixel!
+      pendingDragPointRef.current = { x: e.clientX, y: e.clientY };
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          const pt = pendingDragPointRef.current;
+          const ghost = dragGhostRef.current;
+          if (pt && ghost) {
+            ghost.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0) translate(-50%, -50%) scale(1.12)`;
+          }
+          if (pt) {
+            const nextHover = clientToCoord(pt.x, pt.y);
+            setHoverCoord((prev) =>
+              prev?.r === nextHover?.r && prev?.c === nextHover?.c ? prev : nextHover,
+            );
+          }
+        });
+      }
     } else if (editorMode && e.buttons === 1) {
       const coord = clientToCoord(e.clientX, e.clientY);
       if (coord) onEditorSquareClick?.(coord);
@@ -239,6 +530,19 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent) => {
+    try {
+      if (boardRef.current?.hasPointerCapture?.(e.pointerId)) {
+        boardRef.current.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+
     if (rightDragStart) {
       const endCoord = clientToCoord(e.clientX, e.clientY);
       if (endCoord) toggleArrow(rightDragStart, endCoord);
@@ -249,11 +553,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (draggingFrom) {
       const dropCoord = clientToCoord(e.clientX, e.clientY);
       if (dropCoord && (dropCoord.r !== draggingFrom.r || dropCoord.c !== draggingFrom.c)) {
-        tryExecuteMove(draggingFrom, dropCoord);
+        lastDraggedMoveKeyRef.current = `${draggingFrom.r},${draggingFrom.c}->${dropCoord.r},${dropCoord.c}`;
+        const moved = tryExecuteMove(draggingFrom, dropCoord);
+        if (!moved) {
+          lastDraggedMoveKeyRef.current = null;
+        }
       }
       setDraggingFrom(null);
-      setDragPos(null);
+      setDragBoardSize(null);
       setHoverCoord(null);
+      dragStartClientRef.current = null;
     }
   };
 
@@ -285,7 +594,14 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     return list;
   }, [customArrows, bestMove, settings.showBestMoveArrow, editorMode]);
 
-  const draggedPiece = draggingFrom ? board[draggingFrom.r][draggingFrom.c] : null;
+  const draggedPiece =
+    draggingFrom &&
+    draggingFrom.r >= 0 &&
+    draggingFrom.r < board.length &&
+    draggingFrom.c >= 0 &&
+    draggingFrom.c < (board[draggingFrom.r]?.length ?? 0)
+      ? board[draggingFrom.r][draggingFrom.c]
+      : null;
   const aspectRatio = `${cols} / ${rows}`;
 
   return (
@@ -333,15 +649,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           onPointerUp={handlePointerUp}
           onPointerCancel={() => {
             setDraggingFrom(null);
-            setDragPos(null);
+            setDragBoardSize(null);
             setHoverCoord(null);
             setRightDragStart(null);
+            dragStartClientRef.current = null;
           }}
         >
           {visualRows.map((r, vrIdx) =>
             visualCols.map((c, vcIdx) => {
               const isLight = (r + c) % 2 === 0;
-              const piece = board[r][c];
+              const piece = board[r]?.[c] ?? null;
               const isSelected = selected?.r === r && selected?.c === c;
               const isLastFrom =
                 settings.showLastMove &&
@@ -426,17 +743,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   )}
 
                   {/* Piece */}
-                  {piece && !isBeingDragged && (
-                    <div
-                      className="relative z-10 w-[86%] h-[86%] pointer-events-none transition-transform"
-                      style={{
-                        transitionDuration: `${settings.animationMs}ms`,
-                        transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)',
-                      }}
-                    >
-                      <ChessPiece type={piece.type} color={piece.color} pieceSet={settings.pieceSet} />
-                    </div>
-                  )}
+                  {piece &&
+                    !isBeingDragged &&
+                    !slidingPieces.some((sp) => sp.to.r === r && sp.to.c === c) && (
+                      <div className="relative z-10 w-[86%] h-[86%] pointer-events-none">
+                        <ChessPiece type={piece.type} color={piece.color} pieceSet={settings.pieceSet} />
+                      </div>
+                    )}
 
                   {/* Legal Move Dot / Ring */}
                   {isLegalTarget && (
@@ -448,10 +761,58 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                       )}
                     </div>
                   )}
+
+                  {/* Review Classification Corner Badge */}
+                  {moveBadge && moveBadge.coord.r === r && moveBadge.coord.c === c && (
+                    <div
+                      title={moveBadge.title}
+                      className="absolute -top-0.5 -right-0.5 z-35 min-w-[18px] h-[18px] sm:min-w-[22px] sm:h-[22px] px-1 rounded-full flex items-center justify-center text-[9px] sm:text-[11px] font-bold text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none"
+                      style={{ backgroundColor: moveBadge.bg }}
+                    >
+                      {moveBadge.symbol}
+                    </div>
+                  )}
                 </div>
               );
             }),
           )}
+
+          {/* Fading Captured Piece Layer (compositor-only) */}
+          {fadingCapture && (
+            <div
+              key={fadingCapture.id}
+              className="absolute top-0 left-0 pointer-events-none z-20 flex items-center justify-center"
+              style={{
+                width: `${100 / cols}%`,
+                height: `${100 / rows}%`,
+                transform: `translate3d(${(flipped ? cols - 1 - fadingCapture.at.c : fadingCapture.at.c) * 100}%, ${(flipped ? rows - 1 - fadingCapture.at.r : fadingCapture.at.r) * 100}%, 0)`,
+              }}
+            >
+              <div className="w-[86%] h-[86%] anim-captured-fade">
+                <ChessPiece
+                  type={fadingCapture.piece.type}
+                  color={fadingCapture.piece.color}
+                  pieceSet={settings.pieceSet}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Sliding Pieces Overlay Layer (Instant Web Animations API, zero lag) */}
+          {slidingPieces.map((sp) => (
+            <SlidingGhost
+              key={sp.id}
+              piece={sp.piece}
+              fromDr={flipped ? rows - 1 - sp.from.r : sp.from.r}
+              fromDc={flipped ? cols - 1 - sp.from.c : sp.from.c}
+              toDr={flipped ? rows - 1 - sp.to.r : sp.to.r}
+              toDc={flipped ? cols - 1 - sp.to.c : sp.to.c}
+              rows={rows}
+              cols={cols}
+              durationMs={settings.animationMs}
+              pieceSet={settings.pieceSet}
+            />
+          ))}
 
           {/* SVG Arrows Layer */}
           {allArrows.length > 0 && (
@@ -471,7 +832,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                     refY="2.1"
                     orient="auto"
                   >
-                    <polygon points="0 0, 4.2 2.1, 0 4.2" fill={arrow.color} fillOpacity="0.82" />
+                    <polygon points="0 0, 4.2 2.1, 0 4.2" fill={arrow.color} fillOpacity="0.86" />
                   </marker>
                 ))}
               </defs>
@@ -492,8 +853,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                     x2={x2}
                     y2={y2}
                     stroke={arrow.color}
-                    strokeOpacity="0.78"
+                    strokeOpacity={arrow.dashed ? '0.88' : '0.78'}
                     strokeWidth={Math.max(1.2, 16 / Math.max(rows, cols))}
+                    strokeDasharray={arrow.dashed ? '2.6 2.0' : undefined}
                     strokeLinecap="round"
                     markerEnd={`url(#arrow-head-${idx})`}
                   />
@@ -502,15 +864,15 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             </svg>
           )}
 
-          {/* Dragging Floating Piece */}
-          {draggedPiece && dragPos && boardRef.current && (
+          {/* Dragging Floating Piece (Direct GPU transform ref) */}
+          {draggedPiece && dragBoardSize && (
             <div
-              className="pointer-events-none fixed z-50 -translate-x-1/2 -translate-y-1/2"
+              ref={dragGhostRef}
+              className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
               style={{
-                left: boardRef.current.getBoundingClientRect().left + dragPos.x,
-                top: boardRef.current.getBoundingClientRect().top + dragPos.y,
-                width: `${(boardRef.current.getBoundingClientRect().width / cols) * 1.1}px`,
-                height: `${(boardRef.current.getBoundingClientRect().height / rows) * 1.1}px`,
+                width: `${dragBoardSize.width / Math.max(1, cols)}px`,
+                height: `${dragBoardSize.height / Math.max(1, rows)}px`,
+                filter: 'drop-shadow(0 12px 16px rgba(0,0,0,0.32))',
               }}
             >
               <ChessPiece

@@ -121,8 +121,10 @@ export function parseFen(fen: string, explicitRows?: number, explicitCols?: numb
 
   const board = createEmptyBoard(inferredRows, inferredCols);
   for (let r = 0; r < Math.min(inferredRows, parsedRows.length); r++) {
-    for (let c = 0; c < Math.min(inferredCols, parsedRows[r].length); c++) {
-      board[r][c] = parsedRows[r][c];
+    const srcRow = parsedRows[r];
+    if (!srcRow) continue;
+    for (let c = 0; c < Math.min(inferredCols, srcRow.length); c++) {
+      board[r][c] = srcRow[c] ?? null;
     }
   }
 
@@ -535,13 +537,52 @@ export function getLegalMoves(
   fromOnly?: Coord,
 ): Move[] {
   const pseudo = getPseudoLegalMoves(state, fromOnly);
-  const hasKing = findKing(state.board, state.turn) !== null;
-  if (!hasKing) return pseudo;
+  const { board, rows, cols, turn } = state;
+  const kingCoord = findKing(board, turn);
+  if (!kingCoord) return pseudo;
 
-  return pseudo.filter((m) => {
-    const nextBoard = applyMoveToBoard(state.board, m);
-    return !isKingInCheck({ board: nextBoard, rows: state.rows, cols: state.cols }, state.turn);
-  });
+  const enemy = oppositeColor(turn);
+  const legal: Move[] = [];
+
+  for (let i = 0; i < pseudo.length; i++) {
+    const m = pseudo[i];
+    if (m.isCastling) {
+      // Castling is rare; validate using cloned board
+      const nextBoard = applyMoveToBoard(board, m);
+      if (!isKingInCheck({ board: nextBoard, rows, cols }, turn)) {
+        legal.push(m);
+      }
+      continue;
+    }
+
+    // Zero-allocation in-place make & restore
+    const srcPiece = board[m.from.r]?.[m.from.c] ?? null;
+    const dstPiece = board[m.to.r]?.[m.to.c] ?? null;
+    if (!srcPiece) continue;
+
+    let epPiece: Piece | null = null;
+    if (m.isEnPassant) {
+      epPiece = board[m.from.r][m.to.c];
+      board[m.from.r][m.to.c] = null;
+    }
+
+    board[m.from.r][m.from.c] = null;
+    board[m.to.r][m.to.c] = m.promotion ? { type: m.promotion, color: turn } : srcPiece;
+
+    const kPos = m.piece.type === 'k' ? m.to : kingCoord;
+    const inCheck = isSquareAttacked(board, kPos, enemy, rows, cols);
+
+    // Restore board
+    board[m.from.r][m.from.c] = srcPiece;
+    board[m.to.r][m.to.c] = dstPiece;
+    if (m.isEnPassant) {
+      board[m.from.r][m.to.c] = epPiece;
+    }
+
+    if (!inCheck) legal.push(m);
+  }
+
+  return legal;
 }
 
 export function formatMoveSan(
@@ -809,18 +850,38 @@ export function makeMoveFast(state: GameState, move: Move): {
   captured: Piece | null;
   epCapturedCoord: Coord | null;
   castlingRookMove: { from: Coord; to: Coord } | null;
+  applied: boolean;
 } {
   const prevCastling = { ...state.castling };
   const prevEnPassant = state.enPassant ? { ...state.enPassant } : null;
   const prevHalfMove = state.halfMoveClock;
   const prevFullMove = state.fullMoveNumber;
   const prevTurn = state.turn;
+
+  if (
+    !isInBounds(move.from.r, move.from.c, state.rows, state.cols) ||
+    !isInBounds(move.to.r, move.to.c, state.rows, state.cols) ||
+    !state.board[move.from.r]?.[move.from.c]
+  ) {
+    return {
+      prevCastling,
+      prevEnPassant,
+      prevHalfMove,
+      prevFullMove,
+      prevTurn,
+      captured: null,
+      epCapturedCoord: null,
+      castlingRookMove: null,
+      applied: false,
+    };
+  }
+
   const captured = state.board[move.to.r][move.to.c];
   let epCapturedCoord: Coord | null = null;
   let castlingRookMove: { from: Coord; to: Coord } | null = null;
 
   state.board[move.from.r][move.from.c] = null;
-  if (move.isEnPassant) {
+  if (move.isEnPassant && isInBounds(move.from.r, move.to.c, state.rows, state.cols)) {
     epCapturedCoord = { r: move.from.r, c: move.to.c };
     state.board[move.from.r][move.to.c] = null;
   }
@@ -829,9 +890,11 @@ export function makeMoveFast(state: GameState, move: Move): {
     const rookCol = findCastlingRookCol(state.board, move.from.r, move.from.c, dir, move.piece.color);
     if (rookCol !== null) {
       const toCol = move.to.c - dir;
-      castlingRookMove = { from: { r: move.from.r, c: rookCol }, to: { r: move.from.r, c: toCol } };
-      state.board[move.from.r][toCol] = state.board[move.from.r][rookCol];
-      state.board[move.from.r][rookCol] = null;
+      if (isInBounds(move.from.r, toCol, state.rows, state.cols)) {
+        castlingRookMove = { from: { r: move.from.r, c: rookCol }, to: { r: move.from.r, c: toCol } };
+        state.board[move.from.r][toCol] = state.board[move.from.r][rookCol];
+        state.board[move.from.r][rookCol] = null;
+      }
     }
   }
 
@@ -866,6 +929,7 @@ export function makeMoveFast(state: GameState, move: Move): {
     captured,
     epCapturedCoord,
     castlingRookMove,
+    applied: true,
   };
 }
 
@@ -874,16 +938,21 @@ export function undoMoveFast(
   move: Move,
   undo: ReturnType<typeof makeMoveFast>,
 ): void {
+  if (!undo.applied) return;
   state.turn = undo.prevTurn;
   state.castling = undo.prevCastling;
   state.enPassant = undo.prevEnPassant;
   state.halfMoveClock = undo.prevHalfMove;
   state.fullMoveNumber = undo.prevFullMove;
 
-  state.board[move.from.r][move.from.c] = move.piece;
-  state.board[move.to.r][move.to.c] = undo.captured;
+  if (isInBounds(move.from.r, move.from.c, state.rows, state.cols)) {
+    state.board[move.from.r][move.from.c] = move.piece;
+  }
+  if (isInBounds(move.to.r, move.to.c, state.rows, state.cols)) {
+    state.board[move.to.r][move.to.c] = undo.captured;
+  }
 
-  if (undo.epCapturedCoord) {
+  if (undo.epCapturedCoord && isInBounds(undo.epCapturedCoord.r, undo.epCapturedCoord.c, state.rows, state.cols)) {
     state.board[undo.epCapturedCoord.r][undo.epCapturedCoord.c] = move.captured ?? {
       type: 'p',
       color: oppositeColor(move.piece.color),
@@ -891,8 +960,10 @@ export function undoMoveFast(
   }
   if (undo.castlingRookMove) {
     const { from, to } = undo.castlingRookMove;
-    state.board[from.r][from.c] = state.board[to.r][to.c];
-    state.board[to.r][to.c] = null;
+    if (isInBounds(from.r, from.c, state.rows, state.cols) && isInBounds(to.r, to.c, state.rows, state.cols)) {
+      state.board[from.r][from.c] = state.board[to.r][to.c];
+      state.board[to.r][to.c] = null;
+    }
   }
 }
 
@@ -951,3 +1022,142 @@ export function exportPgn(state: GameState, meta?: { white?: string; black?: str
 
   return `${headers}\n\n${movesText.join(' ')} ${result}`.trim();
 }
+
+export function exportAnnotatedPgn(
+  state: GameState,
+  annotations: { evalText?: string; symbol?: string; comment?: string }[],
+  meta?: { white?: string; black?: string; event?: string; whiteAccuracy?: number; blackAccuracy?: number },
+): string {
+  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '.');
+  let result = '*';
+  if (state.status === 'checkmate' || state.status === 'resigned' || state.status === 'timeout') {
+    result = state.winner === 'w' ? '1-0' : '0-1';
+  } else if (state.status.startsWith('draw') || state.status === 'stalemate') {
+    result = '1/2-1/2';
+  }
+
+  const headerLines = [
+    `[Event "${meta?.event || 'Revisión — Ajedrez Infinito'}"]`,
+    `[Site "Ajedrez Infinito"]`,
+    `[Date "${dateStr}"]`,
+    `[White "${meta?.white || 'Blancas'}"]`,
+    `[Black "${meta?.black || 'Negras'}"]`,
+    `[BoardSize "${state.cols}x${state.rows}"]`,
+    `[Result "${result}"]`,
+  ];
+  if (typeof meta?.whiteAccuracy === 'number') headerLines.push(`[WhiteAccuracy "${meta.whiteAccuracy.toFixed(1)}"]`);
+  if (typeof meta?.blackAccuracy === 'number') headerLines.push(`[BlackAccuracy "${meta.blackAccuracy.toFixed(1)}"]`);
+
+  const parts: string[] = [];
+  for (let i = 0; i < state.history.length; i += 2) {
+    const num = i / 2 + 1;
+    const w = state.history[i];
+    const b = state.history[i + 1];
+    const wAnn = annotations[i];
+    const bAnn = annotations[i + 1];
+
+    const fmt = (san: string, ann?: { evalText?: string; symbol?: string; comment?: string }) => {
+      const sym = ann?.symbol && ann.symbol !== '·' ? ann.symbol : '';
+      const bits: string[] = [];
+      if (ann?.evalText) bits.push(`[%eval ${ann.evalText}]`);
+      if (ann?.comment) bits.push(ann.comment.replace(/[{}]/g, ''));
+      const comment = bits.length ? ` { ${bits.join(' ')} }` : '';
+      return `${san}${sym}${comment}`;
+    };
+
+    if (w) {
+      parts.push(`${num}. ${fmt(w.san, wAnn)}`);
+      if (b) parts.push(fmt(b.san, bAnn));
+    }
+  }
+
+  return `${headerLines.join('\n')}\n\n${parts.join(' ')} ${result}`.trim();
+}
+
+export function importPgn(pgn: string): { initialState: GameState; finalState: GameState; error?: string; meta: Record<string, string> } {
+  const meta: Record<string, string> = {};
+  const headerRegex = /^\s*\[(\w+)\s+"([^"]*)"\]\s*$/gm;
+  let match: RegExpExecArray | null;
+  while ((match = headerRegex.exec(pgn)) !== null) {
+    meta[match[1]] = match[2];
+  }
+
+  let rows = 8;
+  let cols = 8;
+  if (meta.BoardSize) {
+    const m = meta.BoardSize.match(/(\d+)\s*[xX×]\s*(\d+)/);
+    if (m) {
+      cols = Math.max(4, Math.min(12, parseInt(m[1], 10) || 8));
+      rows = Math.max(4, Math.min(12, parseInt(m[2], 10) || 8));
+    }
+  }
+
+  const initialFen = meta.FEN?.trim();
+  const initialState = initialFen
+    ? parseFen(initialFen, rows, cols)
+    : createStandardState();
+
+  // Strip headers, comments, nested variations, and NAGs
+  let body = pgn.replace(/^\s*\[[^\]]*\]\s*$/gm, ' ');
+  body = body.replace(/\{[^}]*\}/g, ' ');
+  // Remove parenthesized variations (up to 4 nesting passes)
+  for (let pass = 0; pass < 4; pass++) {
+    const next = body.replace(/\([^()]*\)/g, ' ');
+    if (next === body) break;
+    body = next;
+  }
+  body = body.replace(/\$\d+/g, ' ');
+  body = body.replace(/\b(1-0|0-1|1\/2-1\/2|\*)\b/g, ' ');
+  body = body.replace(/\d+\.(\.\.)?/g, ' ');
+
+  const tokens = body
+    .split(/\s+/)
+    .map((t) => t.replace(/[!?]+$/g, '').trim())
+    .filter((t) => t.length > 0);
+
+  if (tokens.length === 0) {
+    return { initialState, finalState: cloneGameState(initialState), meta, error: 'No se encontraron jugadas válidas en el PGN.' };
+  }
+
+  const normalizeSan = (s: string) =>
+    s
+      .replace(/0-0-0/g, 'O-O-O')
+      .replace(/0-0/g, 'O-O')
+      .replace(/[+#]+$/g, '')
+      .replace(/e\.p\./gi, '');
+
+  let current = cloneGameState(initialState);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const normTok = normalizeSan(tok);
+    const legal = getLegalMoves(current);
+    const matched = legal.find((m) => {
+      const san = formatMoveSan(current, m);
+      if (san === tok || normalizeSan(san) === normTok) return true;
+      // Fallback UCI notation like e2e4 / e7e8q
+      const uci =
+        coordToAlgebraic(m.from, current.rows) +
+        coordToAlgebraic(m.to, current.rows) +
+        (m.promotion ?? '');
+      return uci.toLowerCase() === tok.toLowerCase();
+    });
+
+    if (!matched) {
+      return {
+        initialState,
+        finalState: current,
+        meta,
+        error: i === 0
+          ? `No se pudo interpretar la jugada «${tok}».`
+          : `Se cargaron ${i} jugadas; no se pudo interpretar «${tok}».`,
+      };
+    }
+
+    const res = makeMove(current, matched.from, matched.to, matched.promotion);
+    if (!res) break;
+    current = res.state;
+  }
+
+  return { initialState, finalState: current, meta };
+}
+

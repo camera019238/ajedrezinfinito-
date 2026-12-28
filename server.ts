@@ -373,11 +373,21 @@ function serializeRoomSummary(room: MultiplayerRoom) {
   };
 }
 
+function safeSend(ws: WebSocket, raw: string) {
+  try {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(raw);
+    }
+  } catch {
+    // Ignore send errors on closing sockets
+  }
+}
+
 function broadcastToRoom(roomId: string, payload: unknown) {
   const raw = JSON.stringify(payload);
   for (const [ws, info] of clientSockets.entries()) {
-    if (info.roomId === roomId && ws.readyState === WebSocket.OPEN) {
-      ws.send(raw);
+    if (info.roomId === roomId) {
+      safeSend(ws, raw);
     }
   }
 }
@@ -385,9 +395,7 @@ function broadcastToRoom(roomId: string, payload: unknown) {
 function broadcastAll(payload: unknown) {
   const raw = JSON.stringify(payload);
   for (const ws of clientSockets.keys()) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(raw);
-    }
+    safeSend(ws, raw);
   }
 }
 
@@ -405,6 +413,15 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
 app.use(express.json({ limit: '64kb' }));
+
+// Graceful JSON parse error handler
+app.use((err: Error & { status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'Formato JSON inválido.' });
+    return;
+  }
+  next(err);
+});
 
 // Security headers (no X-Frame-Options to preserve iframe embedding)
 app.use((_req, res, next) => {
@@ -630,6 +647,10 @@ app.post('/api/admin/devtools/clear-empty-rooms', requireAdmin, (req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
+wss.on('error', (err) => {
+  console.error('Error en WebSocketServer:', err.message);
+});
+
 wss.on('connection', (ws) => {
   const clientId = crypto.randomUUID();
   clientSockets.set(ws, { clientId, roomId: null, name: 'Jugador' });
@@ -637,7 +658,16 @@ wss.on('connection', (ws) => {
     serverStats.peakConcurrentConnections = clientSockets.size;
   }
 
-  ws.send(
+  ws.on('error', () => {
+    const client = clientSockets.get(ws);
+    if (client) {
+      leaveRoom(ws, client);
+      clientSockets.delete(ws);
+    }
+  });
+
+  safeSend(
+    ws,
     JSON.stringify({
       type: 'connected',
       clientId,
@@ -648,12 +678,13 @@ wss.on('connection', (ws) => {
   broadcastLobbyList();
 
   ws.on('message', (raw) => {
-    let msg: Record<string, unknown>;
     try {
-      msg = JSON.parse(String(raw));
-    } catch {
-      return;
-    }
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
 
     const client = clientSockets.get(ws);
     if (!client) return;
@@ -980,6 +1011,10 @@ wss.on('connection', (ws) => {
       });
       broadcastToRoom(room.id, { type: 'room:rematched', room: serializeRoom(room) });
       return;
+    }
+    } catch (err) {
+      console.error('Error procesando mensaje WS:', err);
+      safeSend(ws, JSON.stringify({ type: 'error', message: 'Error interno al procesar la acción.' }));
     }
   });
 

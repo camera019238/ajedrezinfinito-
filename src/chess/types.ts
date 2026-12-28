@@ -71,16 +71,104 @@ export interface MoveRecord {
 
 export type MoveClassification =
   | 'brillante'
+  | 'mejor'
   | 'excelente'
   | 'buena'
   | 'imprecision'
   | 'error'
-  | 'grave';
+  | 'grave'
+  | 'unica';
+
+export type GamePhase = 'apertura' | 'mediojuego' | 'final';
+
+export type ReviewDepth = 'fast' | 'standard' | 'deep';
+
+export interface ReviewMoveDetail {
+  ply: number; // 1-based half-move index
+  moveNumber: number;
+  turn: Color;
+  move: Move;
+  san: string;
+  fenBefore: string;
+  fenAfter: string;
+  evalBefore: number;
+  evalAfter: number;
+  mateBefore: number | null;
+  mateAfter: number | null;
+  cpLoss: number;
+  accuracy: number;
+  swing: number; // White-perspective eval delta (after - before)
+  classification: MoveClassification;
+  bestMove: Move | null;
+  bestMoveSan: string | null;
+  bestEvalCp: number;
+  bestMate: number | null;
+  bestPvSan: string[];
+  playedPvSan: string[];
+  phase: GamePhase;
+  legalCount: number;
+  isCapture: boolean;
+  isCheck: boolean;
+  isCheckmate: boolean;
+  isCastling: boolean;
+  isPromotion: boolean;
+  leadFlipped: boolean;
+  missedMate: boolean;
+  allowedMate: boolean;
+  explanation: string;
+  tip: string | null;
+}
+
+export interface ReviewPhaseStats {
+  w: number | null;
+  b: number | null;
+  wCount: number;
+  bCount: number;
+  startPly: number | null;
+  endPly: number | null;
+}
+
+export interface ReviewKeyMoment {
+  ply: number;
+  moveNumber: number;
+  turn: Color;
+  san: string;
+  classification: MoveClassification;
+  swing: number;
+  evalBefore: number;
+  evalAfter: number;
+  label: string;
+  summary: string;
+}
+
+export interface GameReviewReport {
+  depth: ReviewDepth;
+  initialEval: number;
+  moves: ReviewMoveDetail[];
+  whiteAccuracy: number;
+  blackAccuracy: number;
+  whiteAcpl: number;
+  blackAcpl: number;
+  whiteEloEstimate: number;
+  blackEloEstimate: number;
+  whiteMaxLoss: number;
+  blackMaxLoss: number;
+  counts: {
+    w: Record<MoveClassification, number>;
+    b: Record<MoveClassification, number>;
+  };
+  phases: Record<GamePhase, ReviewPhaseStats>;
+  keyMoments: ReviewKeyMoment[];
+  openingName: string | null;
+  openingEco: string | null;
+  completed: boolean;
+}
 
 export interface Arrow {
   from: Coord;
   to: Coord;
   color: string;
+  dashed?: boolean;
 }
 
 export interface AnalysisLine {
@@ -261,7 +349,7 @@ export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   showEvalBar: true,
   showBestMoveArrow: true,
   autoQueen: false,
-  animationMs: 180,
+  animationMs: 140,
   boardRadius: 10,
   flipOnTurnLocal: false,
 };

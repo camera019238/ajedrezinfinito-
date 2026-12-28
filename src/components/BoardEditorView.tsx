@@ -67,7 +67,16 @@ export const BoardEditorView: React.FC<BoardEditorViewProps> = ({
   };
 
   const handleSquareClick = (coord: Coord) => {
+    if (
+      coord.r < 0 ||
+      coord.r >= editorState.rows ||
+      coord.c < 0 ||
+      coord.c >= editorState.cols
+    ) {
+      return;
+    }
     const next = cloneGameState(editorState);
+    if (!next.board[coord.r]) return;
     if (brush === 'erase') {
       next.board[coord.r][coord.c] = null;
     } else {
