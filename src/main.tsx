@@ -5,12 +5,23 @@ import App from './App.tsx';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({
-    immediate: true,
-    onRegisterError() {
-      // Ignore SW registration errors in sandboxed/http contexts
-    },
-  });
+  if (import.meta.env.PROD) {
+    registerSW({
+      immediate: true,
+      onRegisterError() {
+        // Ignore SW registration errors in sandboxed/http contexts
+      },
+    });
+  } else {
+    navigator.serviceWorker
+      .getRegistrations()
+      .then((regs) => {
+        for (const r of regs) {
+          void r.unregister();
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 interface ErrorBoundaryState {

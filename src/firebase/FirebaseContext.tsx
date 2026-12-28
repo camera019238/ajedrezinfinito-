@@ -246,8 +246,26 @@ export const FirebaseProvider: React.FC<{
       const res = await signInWithPopup(auth, googleProvider);
       return res.user;
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('popup-closed-by-user') && !msg.includes('cancelled-popup-request')) {
+      if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setAuthError(
+          `Dominio no autorizado en Firebase (${host}). Añádelo en Authentication → Settings → Authorized domains.`,
+        );
+      } else if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+        setAuthError(
+          'El navegador bloqueó la ventana emergente de Google. Permite ventanas emergentes e inténtalo de nuevo.',
+        );
+      } else if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
+        setAuthError('Error de red al conectar con Firebase. Revisa tu conexión.');
+      } else if (
+        !msg.includes('popup-closed-by-user') &&
+        !msg.includes('cancelled-popup-request')
+      ) {
         setAuthError('No se pudo completar el inicio de sesión con Google.');
       }
       return null;

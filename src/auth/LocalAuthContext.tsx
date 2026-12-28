@@ -79,9 +79,22 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
-      const data = await res.json();
+      const text = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
-        setLocalError(String(data?.error || 'No se pudo iniciar sesión.'));
+        setLocalError(
+          String(
+            data?.error ||
+              (res.status >= 500
+                ? 'El servidor de sesiones está reiniciando. Inténtalo en unos segundos.'
+                : 'No se pudo iniciar sesión.'),
+          ),
+        );
         return false;
       }
       setLocalToken(String(data.token));
@@ -105,9 +118,22 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username, password, displayName }),
         });
-        const data = await res.json();
+        const text = await res.text();
+        let data: Record<string, unknown> = {};
+        try {
+          data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+        } catch {
+          data = {};
+        }
         if (!res.ok) {
-          setLocalError(String(data?.error || 'No se pudo crear la cuenta.'));
+          setLocalError(
+            String(
+              data?.error ||
+                (res.status >= 500
+                  ? 'El servidor de sesiones está reiniciando. Inténtalo en unos segundos.'
+                  : 'No se pudo crear la cuenta.'),
+            ),
+          );
           return false;
         }
         setLocalToken(String(data.token));
