@@ -101,6 +101,7 @@ export class AnalysisEngine {
   private startTime = 0;
   private sliceDeadline = Infinity;
   private maxNodesPerSlice = 18000;
+  private useQuiescence = true;
 
   abort() {
     this.aborted = true;
@@ -185,6 +186,10 @@ export class AnalysisEngine {
     }
 
     if (depth <= 0) {
+      if (!this.useQuiescence) {
+        const e = evaluatePosition(state);
+        return { score: state.turn === 'w' ? e : -e, pv: [] };
+      }
       return { score: this.quiescence(state, alpha, beta, 2), pv: [] };
     }
 
@@ -368,13 +373,88 @@ export class AnalysisEngine {
     sourceState: GameState,
     depth: number,
     randomness: number,
+    options?: {
+      blunderChance?: number;
+      multiPv?: number;
+      useQuiescence?: boolean;
+      maxNodes?: number;
+      maxMs?: number;
+    },
   ): { move: Move; evalCp: number } | null {
+    const legal = getLegalMoves(sourceState);
+    if (!legal.length) return null;
+    if (legal.length === 1) {
+      return { move: legal[0], evalCp: evaluatePosition(sourceState) };
+    }
+
+    const blunderChance = options?.blunderChance ?? 0;
+    const multiPv = options?.multiPv ?? 8;
+    const useQuiescence = options?.useQuiescence ?? true;
+    const isLarge = sourceState.rows * sourceState.cols > 64;
+    const maxNodes = options?.maxNodes ?? 12000;
+    const maxMs = options?.maxMs ?? 180;
+
+    // Novice (depth 0): mostly random moves with occasional captures, very easy and fun!
+    if (depth <= 0) {
+      if (Math.random() < blunderChance) {
+        const pick = legal[Math.floor(Math.random() * legal.length)];
+        return { move: pick, evalCp: evaluatePosition(sourceState) };
+      }
+      const captures = legal.filter((m) => m.captured);
+      if (captures.length > 0 && Math.random() < 0.65) {
+        const pick = captures[Math.floor(Math.random() * captures.length)];
+        return { move: pick, evalCp: evaluatePosition(sourceState) };
+      }
+      // Shallow 0-ply static evaluation with huge jitter
+      const scored = legal.map((m) => {
+        const sim = cloneStateWithoutHistory(sourceState);
+        makeMoveFast(sim, m);
+        const raw = evaluatePosition(sim);
+        const side = sourceState.turn === 'w' ? raw : -raw;
+        return { m, raw, side: side + (Math.random() - 0.5) * 450 };
+      });
+      scored.sort((a, b) => b.side - a.side);
+      const pool = scored.slice(0, Math.min(scored.length, Math.max(6, Math.ceil(scored.length * 0.45))));
+      const chosen = pool[Math.floor(Math.random() * pool.length)];
+      return { move: chosen.m, evalCp: chosen.raw };
+    }
+
+    // Intentional human-like blunder roll for easier levels (skipping mate-in-1 if obvious? No, beginners miss things!)
+    if (blunderChance > 0 && Math.random() < blunderChance) {
+      const sim = cloneStateWithoutHistory(sourceState);
+      const scored = legal.map((m) => {
+        const u = makeMoveFast(sim, m);
+        const raw = u.applied ? evaluatePosition(sim) : 0;
+        if (u.applied) undoMoveFast(sim, m, u);
+        return {
+          m,
+          raw,
+          side: sourceState.turn === 'w' ? raw : -raw,
+        };
+      });
+      scored.sort((a, b) => b.side - a.side);
+      // Pick from the lower-middle / mediocre slice of legal moves so it genuinely plays softer
+      const startIdx = Math.min(scored.length - 1, Math.max(2, Math.floor(scored.length * 0.28)));
+      const endIdx = Math.min(scored.length, Math.max(startIdx + 3, Math.floor(scored.length * 0.85)));
+      const blunderPool = scored.slice(startIdx, endIdx);
+      const chosen =
+        blunderPool[Math.floor(Math.random() * blunderPool.length)] ??
+        legal[Math.floor(Math.random() * legal.length)];
+      return { move: chosen.m, evalCp: chosen.raw };
+    }
+
     this.startSession();
-    const safeDepth = sourceState.rows * sourceState.cols > 64 ? Math.min(2, depth) : Math.min(3, depth);
-    const snap = this.analyzeDepth(sourceState, safeDepth, 6, 12000, 180);
+    const prevQ = this.useQuiescence;
+    this.useQuiescence = useQuiescence;
+    const safeDepth = isLarge ? Math.min(2, depth) : Math.min(4, depth);
+    let snap: AnalysisSnapshot;
+    try {
+      snap = this.analyzeDepth(sourceState, safeDepth, multiPv, maxNodes, maxMs);
+    } finally {
+      this.useQuiescence = prevQ;
+    }
+
     if (!snap.lines.length) {
-      const legal = getLegalMoves(sourceState);
-      if (!legal.length) return null;
       return { move: legal[Math.floor(Math.random() * legal.length)], evalCp: evaluatePosition(sourceState) };
     }
 
@@ -388,7 +468,29 @@ export class AnalysisEngine {
         sourceState.turn === 'w' ? bestScore - line.score : line.score - bestScore;
       return diff <= randomness;
     });
-    const chosen = acceptable[Math.floor(Math.random() * acceptable.length)] ?? snap.lines[0];
+
+    if (acceptable.length <= 1) {
+      return { move: snap.lines[0].pv[0], evalCp: snap.lines[0].score };
+    }
+
+    // Weighted random selection so games have real variety while matching level strength
+    const temp = Math.max(15, randomness * 0.55);
+    const weights = acceptable.map((line) => {
+      const diff = Math.max(
+        0,
+        sourceState.turn === 'w' ? bestScore - line.score : line.score - bestScore,
+      );
+      return Math.exp(-diff / temp);
+    });
+    const totalW = weights.reduce((a, b) => a + b, 0);
+    let r = Math.random() * totalW;
+    for (let i = 0; i < acceptable.length; i++) {
+      r -= weights[i];
+      if (r <= 0) {
+        return { move: acceptable[i].pv[0], evalCp: acceptable[i].score };
+      }
+    }
+    const chosen = acceptable[acceptable.length - 1] ?? snap.lines[0];
     return { move: chosen.pv[0], evalCp: chosen.score };
   }
 }
@@ -410,17 +512,43 @@ export function classifyMoveLoss(
     legalCount?: number;
     missedMate?: boolean;
     allowedMate?: boolean;
-    isSacrificeLike?: boolean;
+    isBook?: boolean;
+    isRealSacrifice?: boolean;
+    evalBeforeSide?: number;
     evalAfterSide?: number;
+    gapToSecond?: number;
+    leadFlipped?: boolean;
   },
 ): MoveClassification {
+  if (options?.isBook) return 'libro';
   if (options?.legalCount === 1) return 'unica';
   if (options?.allowedMate || options?.missedMate) return 'grave';
-  if (isBest && options?.isSacrificeLike && (options?.evalAfterSide ?? 0) >= 80) {
+
+  // Brilliant (!!): genuinely rare — best move, real tactical sacrifice leaving piece
+  // capturable by lower-value enemy piece, not already crushing, clear advantage kept,
+  // and clearly stronger than the second-best move.
+  if (
+    isBest &&
+    (options?.legalCount ?? 0) >= 3 &&
+    options?.isRealSacrifice &&
+    (options?.evalBeforeSide ?? 0) < 450 &&
+    (options?.evalAfterSide ?? 0) >= 120 &&
+    (options?.gapToSecond ?? 0) >= 75
+  ) {
     return 'brillante';
   }
-  if (isBest && cpLoss <= 8) return 'mejor';
-  if (cpLoss <= 22) return 'excelente';
+
+  // Great move (!): rare — exact best move (or nearly) that is clearly the ONLY good
+  // move in the position (second option >= 110 cp worse) or decisively flips the game.
+  if (
+    (isBest || cpLoss <= 10) &&
+    ((options?.gapToSecond ?? 0) >= 110 ||
+      (Boolean(options?.leadFlipped) && (options?.evalAfterSide ?? 0) >= -20))
+  ) {
+    return 'excelente';
+  }
+
+  if (isBest && cpLoss <= 5) return 'mejor';
   if (cpLoss <= 65) return 'buena';
   if (cpLoss <= 130) return 'imprecision';
   if (cpLoss <= 260) return 'error';
@@ -448,6 +576,15 @@ export const CLASSIFICATION_META: Record<
     arrowColor: '#0d9488',
     order: 0,
   },
+  excelente: {
+    label: 'Excelente',
+    symbol: '!',
+    colorClass: 'text-sky-600 dark:text-sky-400',
+    badgeBg: '#0284c7',
+    barColor: '#0ea5e9',
+    arrowColor: '#0284c7',
+    order: 1,
+  },
   mejor: {
     label: 'Mejor',
     symbol: '★',
@@ -455,25 +592,25 @@ export const CLASSIFICATION_META: Record<
     badgeBg: '#047857',
     barColor: '#059669',
     arrowColor: '#059669',
-    order: 1,
-  },
-  excelente: {
-    label: 'Excelente',
-    symbol: '!',
-    colorClass: 'text-emerald-600 dark:text-emerald-400',
-    badgeBg: '#10b981',
-    barColor: '#34d399',
-    arrowColor: '#10b981',
     order: 2,
+  },
+  libro: {
+    label: 'Libro',
+    symbol: 'L',
+    colorClass: 'text-amber-800 dark:text-amber-400',
+    badgeBg: '#92400e',
+    barColor: '#b45309',
+    arrowColor: '#a16207',
+    order: 3,
   },
   unica: {
     label: 'Única',
     symbol: '□',
-    colorClass: 'text-sky-600 dark:text-sky-400',
-    badgeBg: '#0284c7',
-    barColor: '#0ea5e9',
-    arrowColor: '#0284c7',
-    order: 3,
+    colorClass: 'text-indigo-600 dark:text-indigo-400',
+    badgeBg: '#4f46e5',
+    barColor: '#6366f1',
+    arrowColor: '#4f46e5',
+    order: 4,
   },
   buena: {
     label: 'Buena',
@@ -482,7 +619,7 @@ export const CLASSIFICATION_META: Record<
     badgeBg: '#64748b',
     barColor: '#94a3b8',
     arrowColor: '#64748b',
-    order: 4,
+    order: 5,
   },
   imprecision: {
     label: 'Imprecisión',
@@ -491,7 +628,7 @@ export const CLASSIFICATION_META: Record<
     badgeBg: '#d97706',
     barColor: '#f59e0b',
     arrowColor: '#d97706',
-    order: 5,
+    order: 6,
   },
   error: {
     label: 'Error',
@@ -500,7 +637,7 @@ export const CLASSIFICATION_META: Record<
     badgeBg: '#ea580c',
     barColor: '#f97316',
     arrowColor: '#ea580c',
-    order: 6,
+    order: 7,
   },
   grave: {
     label: 'Grave',
@@ -509,14 +646,15 @@ export const CLASSIFICATION_META: Record<
     badgeBg: '#dc2626',
     barColor: '#ef4444',
     arrowColor: '#dc2626',
-    order: 7,
+    order: 8,
   },
 };
 
 export const CLASSIFICATION_ORDER: MoveClassification[] = [
   'brillante',
-  'mejor',
   'excelente',
+  'mejor',
+  'libro',
   'unica',
   'buena',
   'imprecision',
@@ -525,40 +663,101 @@ export const CLASSIFICATION_ORDER: MoveClassification[] = [
 ];
 
 const OPENING_BOOK: { eco: string; name: string; seq: string[] }[] = [
+  // Open games (1. e4 e5)
+  { eco: 'C65', name: 'Española · Defensa Berlinesa', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'Nf6'] },
+  { eco: 'C70', name: 'Española · Variante Morphy', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Ba4', 'Nf6', 'O-O'] },
+  { eco: 'C60', name: 'Apertura Española (Ruy López)', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6'] },
   { eco: 'C60', name: 'Apertura Española (Ruy López)', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bb5'] },
+  { eco: 'C54', name: 'Italiana · Giuoco Piano', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'c3', 'Nf6', 'd3'] },
+  { eco: 'C53', name: 'Italiana · Giuoco Piano', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5'] },
+  { eco: 'C55', name: 'Italiana · Dos Caballos', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Nf6', 'Ng5', 'd5'] },
+  { eco: 'C55', name: 'Italiana · Dos Caballos', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Nf6'] },
   { eco: 'C50', name: 'Apertura Italiana', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4'] },
+  { eco: 'C45', name: 'Apertura Escocesa', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'd4', 'exd4', 'Nxd4'] },
   { eco: 'C45', name: 'Apertura Escocesa', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'd4'] },
+  { eco: 'C48', name: 'Cuatro Caballos · Española', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Nc3', 'Nf6', 'Bb5'] },
   { eco: 'C47', name: 'Apertura de los Cuatro Caballos', seq: ['e4', 'e5', 'Nf3', 'Nc6', 'Nc3', 'Nf6'] },
+  { eco: 'C42', name: 'Defensa Petrov', seq: ['e4', 'e5', 'Nf3', 'Nf6', 'Nxe5', 'd6', 'Nf3', 'Nxe4'] },
   { eco: 'C42', name: 'Defensa Petrov', seq: ['e4', 'e5', 'Nf3', 'Nf6'] },
+  { eco: 'C41', name: 'Defensa Philidor', seq: ['e4', 'e5', 'Nf3', 'd6', 'd4'] },
   { eco: 'C41', name: 'Defensa Philidor', seq: ['e4', 'e5', 'Nf3', 'd6'] },
+  { eco: 'C33', name: 'Gambito de Rey Aceptado', seq: ['e4', 'e5', 'f4', 'exf4'] },
   { eco: 'C30', name: 'Gambito de Rey', seq: ['e4', 'e5', 'f4'] },
+  { eco: 'C25', name: 'Apertura Vienesa', seq: ['e4', 'e5', 'Nc3', 'Nf6'] },
+  { eco: 'C24', name: 'Apertura del Alfil', seq: ['e4', 'e5', 'Bc4', 'Nf6'] },
   { eco: 'C20', name: 'Apertura del Alfil', seq: ['e4', 'e5', 'Bc4'] },
+
+  // Semi-open games (1. e4)
+  { eco: 'B90', name: 'Siciliana Najdorf', seq: ['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3', 'a6'] },
+  { eco: 'B70', name: 'Siciliana Dragón', seq: ['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3', 'g6'] },
+  { eco: 'B50', name: 'Siciliana Abierta', seq: ['e4', 'c5', 'Nf3', 'd6', 'd4', 'cxd4', 'Nxd4'] },
+  { eco: 'B33', name: 'Siciliana Sveshnikov', seq: ['e4', 'c5', 'Nf3', 'Nc6', 'd4', 'cxd4', 'Nxd4', 'Nf6', 'Nc3', 'e5'] },
+  { eco: 'B30', name: 'Siciliana Rossolimo', seq: ['e4', 'c5', 'Nf3', 'Nc6', 'Bb5'] },
+  { eco: 'B22', name: 'Siciliana Alapin', seq: ['e4', 'c5', 'c3', 'd5'] },
+  { eco: 'B23', name: 'Siciliana Cerrada', seq: ['e4', 'c5', 'Nc3', 'Nc6'] },
   { eco: 'B20', name: 'Defensa Siciliana', seq: ['e4', 'c5'] },
-  { eco: 'B10', name: 'Defensa Caro-Kann', seq: ['e4', 'c6'] },
-  { eco: 'B07', name: 'Defensa Pirc', seq: ['e4', 'd6'] },
-  { eco: 'B01', name: 'Defensa Escandinava', seq: ['e4', 'd5'] },
-  { eco: 'B00', name: 'Defensa Alekhine', seq: ['e4', 'Nf6'] },
+  { eco: 'C02', name: 'Francesa · Variante del Avance', seq: ['e4', 'e6', 'd4', 'd5', 'e5'] },
+  { eco: 'C01', name: 'Francesa · Variante del Cambio', seq: ['e4', 'e6', 'd4', 'd5', 'exd5', 'exd5'] },
+  { eco: 'C15', name: 'Francesa · Winawer', seq: ['e4', 'e6', 'd4', 'd5', 'Nc3', 'Bb4'] },
+  { eco: 'C00', name: 'Defensa Francesa', seq: ['e4', 'e6', 'd4', 'd5'] },
   { eco: 'C00', name: 'Defensa Francesa', seq: ['e4', 'e6'] },
+  { eco: 'B12', name: 'Caro-Kann · Variante del Avance', seq: ['e4', 'c6', 'd4', 'd5', 'e5'] },
+  { eco: 'B18', name: 'Caro-Kann · Variante Clásica', seq: ['e4', 'c6', 'd4', 'd5', 'Nc3', 'dxe4', 'Nxe4', 'Bf5'] },
+  { eco: 'B13', name: 'Caro-Kann · Variante del Cambio', seq: ['e4', 'c6', 'd4', 'd5', 'exd5', 'cxd5'] },
+  { eco: 'B10', name: 'Defensa Caro-Kann', seq: ['e4', 'c6', 'd4', 'd5'] },
+  { eco: 'B10', name: 'Defensa Caro-Kann', seq: ['e4', 'c6'] },
+  { eco: 'B01', name: 'Defensa Escandinava', seq: ['e4', 'd5', 'exd5', 'Qxd5', 'Nc3'] },
+  { eco: 'B01', name: 'Defensa Escandinava', seq: ['e4', 'd5'] },
+  { eco: 'B07', name: 'Defensa Pirc', seq: ['e4', 'd6', 'd4', 'Nf6', 'Nc3', 'g6'] },
+  { eco: 'B07', name: 'Defensa Pirc', seq: ['e4', 'd6'] },
+  { eco: 'B02', name: 'Defensa Alekhine', seq: ['e4', 'Nf6', 'e5', 'Nd5'] },
+  { eco: 'B00', name: 'Defensa Alekhine', seq: ['e4', 'Nf6'] },
+
+  // Queen's pawn & closed games (1. d4)
+  { eco: 'D30', name: 'Gambito de Dama Declinado', seq: ['d4', 'd5', 'c4', 'e6', 'Nc3', 'Nf6'] },
+  { eco: 'D20', name: 'Gambito de Dama Aceptado', seq: ['d4', 'd5', 'c4', 'dxc4'] },
+  { eco: 'D10', name: 'Defensa Eslava', seq: ['d4', 'd5', 'c4', 'c6', 'Nf3', 'Nf6'] },
   { eco: 'D06', name: 'Gambito de Dama', seq: ['d4', 'd5', 'c4'] },
-  { eco: 'D02', name: 'Sistema Londres', seq: ['d4', 'd5', 'Nf3', 'Nf6', 'Bf4'] },
-  { eco: 'D02', name: 'Sistema Londres', seq: ['d4', 'd5', 'Bf4'] },
+  { eco: 'D02', name: 'Sistema Londres', seq: ['d4', 'd5', 'Nf3', 'Nf6', 'Bf4', 'e6', 'e3'] },
+  { eco: 'D02', name: 'Sistema Londres', seq: ['d4', 'd5', 'Bf4', 'Nf6', 'e3'] },
+  { eco: 'D05', name: 'Sistema Colle', seq: ['d4', 'd5', 'Nf3', 'Nf6', 'e3', 'e6', 'Bd3'] },
   { eco: 'D00', name: 'Apertura del Peón de Dama', seq: ['d4', 'd5'] },
+  { eco: 'E60', name: 'Defensa India de Rey', seq: ['d4', 'Nf6', 'c4', 'g6', 'Nc3', 'Bg7', 'e4', 'd6'] },
   { eco: 'E60', name: 'Defensa India de Rey', seq: ['d4', 'Nf6', 'c4', 'g6'] },
+  { eco: 'D80', name: 'Defensa Grünfeld', seq: ['d4', 'Nf6', 'c4', 'g6', 'Nc3', 'd5'] },
   { eco: 'E20', name: 'Defensa Nimzo-India', seq: ['d4', 'Nf6', 'c4', 'e6', 'Nc3', 'Bb4'] },
+  { eco: 'E12', name: 'Defensa India de Dama', seq: ['d4', 'Nf6', 'c4', 'e6', 'Nf3', 'b6'] },
+  { eco: 'A45', name: 'Ataque Trompowsky', seq: ['d4', 'Nf6', 'Bg5'] },
   { eco: 'A45', name: 'Defensa India', seq: ['d4', 'Nf6'] },
   { eco: 'A80', name: 'Defensa Holandesa', seq: ['d4', 'f5'] },
+
+  // Flank openings
+  { eco: 'A20', name: 'Inglesa · Variante Simétrica', seq: ['c4', 'c5', 'Nc3', 'Nc6'] },
+  { eco: 'A20', name: 'Inglesa · Siciliana Invertida', seq: ['c4', 'e5', 'Nc3', 'Nf6'] },
   { eco: 'A10', name: 'Apertura Inglesa', seq: ['c4'] },
+  { eco: 'A04', name: 'Apertura Réti', seq: ['Nf3', 'd5', 'c4'] },
   { eco: 'A04', name: 'Apertura Réti', seq: ['Nf3'] },
+  { eco: 'A02', name: 'Apertura Bird', seq: ['f4'] },
+
+  // Roots
   { eco: 'C20', name: 'Apertura Abierta', seq: ['e4', 'e5'] },
   { eco: 'B00', name: 'Apertura de Peón de Rey', seq: ['e4'] },
   { eco: 'A40', name: 'Apertura de Peón de Dama', seq: ['d4'] },
 ];
 
-export function detectOpening(sanHistory: string[], rows: number, cols: number): { name: string | null; eco: string | null } {
+function cleanSanToken(s: string): string {
+  return s.replace(/[+#!?]+$/g, '');
+}
+
+export function detectOpening(
+  sanHistory: string[],
+  rows: number,
+  cols: number,
+): { name: string | null; eco: string | null } {
   if (rows !== 8 || cols !== 8 || sanHistory.length === 0) {
     return { name: null, eco: null };
   }
-  const clean = sanHistory.map((s) => s.replace(/[+#!?]+$/g, ''));
+  const clean = sanHistory.map(cleanSanToken);
   let best: { eco: string; name: string; seq: string[] } | null = null;
   for (const entry of OPENING_BOOK) {
     if (clean.length < entry.seq.length) continue;
@@ -574,6 +773,66 @@ export function detectOpening(sanHistory: string[], rows: number, cols: number):
     }
   }
   return best ? { name: best.name, eco: best.eco } : { name: null, eco: null };
+}
+
+export function isOpeningBookMove(
+  sanHistoryBefore: string[],
+  candidateSan: string,
+  rows: number,
+  cols: number,
+): { inBook: boolean; opening: { eco: string; name: string } | null } {
+  if (rows !== 8 || cols !== 8) {
+    return { inBook: false, opening: null };
+  }
+  const seq = [...sanHistoryBefore.map(cleanSanToken), cleanSanToken(candidateSan)];
+  if (seq.length > 10) return { inBook: false, opening: null };
+
+  let best: { eco: string; name: string; len: number } | null = null;
+  for (const entry of OPENING_BOOK) {
+    if (entry.seq.length < seq.length) continue;
+    let matches = true;
+    for (let i = 0; i < seq.length; i++) {
+      if (entry.seq[i] !== seq[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      if (!best || entry.seq.length === seq.length || (best.len !== seq.length && entry.seq.length < best.len)) {
+        best = { eco: entry.eco, name: entry.name, len: entry.seq.length };
+      }
+    }
+  }
+  return best
+    ? { inBook: true, opening: { eco: best.eco, name: best.name } }
+    : { inBook: false, opening: null };
+}
+
+export function getOpeningBookCandidates(
+  sanHistory: string[],
+  rows: number,
+  cols: number,
+): { san: string; openingName: string; eco: string }[] {
+  if (rows !== 8 || cols !== 8 || sanHistory.length >= 10) return [];
+  const clean = sanHistory.map(cleanSanToken);
+  const found = new Map<string, { san: string; openingName: string; eco: string }>();
+  for (const entry of OPENING_BOOK) {
+    if (entry.seq.length <= clean.length) continue;
+    let ok = true;
+    for (let i = 0; i < clean.length; i++) {
+      if (entry.seq[i] !== clean[i]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      const nextSan = entry.seq[clean.length];
+      if (!found.has(nextSan)) {
+        found.set(nextSan, { san: nextSan, openingName: entry.name, eco: entry.eco });
+      }
+    }
+  }
+  return Array.from(found.values()).slice(0, 6);
 }
 
 function countNonPawnMaterial(state: GameState): number {
@@ -632,6 +891,8 @@ function buildMoveExplanation(params: {
   missedMate: boolean;
   allowedMate: boolean;
   legalCount: number;
+  openingName?: string | null;
+  openingEco?: string | null;
 }): { explanation: string; tip: string | null } {
   const {
     classification,
@@ -689,10 +950,27 @@ function buildMoveExplanation(params: {
     };
   }
 
+  if (classification === 'libro') {
+    const label = params.openingName
+      ? `${params.openingEco ? `${params.openingEco} · ` : ''}${params.openingName}`
+      : 'teoría de apertura';
+    return {
+      explanation: `Jugada de libro (${san}). Pertenece a la línea clásica de ${label}.`,
+      tip: 'Continúa desarrollando piezas y luchando por el centro antes de buscar táctica.',
+    };
+  }
+
   if (classification === 'brillante') {
     return {
-      explanation: `Jugada brillante (${san}). Es la mejor opción del motor y mantiene o amplía la iniciativa (${evalAfterStr}) con un recurso táctico o sacrificio valiente.`,
-      tip: 'Aprovecha la ventaja consolidando la seguridad del rey y coordinando las piezas activas.',
+      explanation: `Jugada brillante (${san}). Sacrificio táctico real que ofrece material pero mantiene o dispara tu ventaja (${evalAfterStr}).`,
+      tip: 'Muy poco frecuente: aprovecha la iniciativa coordinando el ataque antes de que el rival se reorganice.',
+    };
+  }
+
+  if (classification === 'excelente') {
+    return {
+      explanation: `Jugada clave (${san}). Era prácticamente la única continuación que conserva el control en esta posición (${evalAfterStr}).`,
+      tip: 'Gran hallazgo: las demás alternativas cedían ventaja importante.',
     };
   }
 
@@ -721,23 +999,16 @@ function buildMoveExplanation(params: {
     };
   }
 
-  if (classification === 'excelente') {
+  if (classification === 'buena') {
     const extra = isCheck
-      ? ' Da jaque y mantiene presión activa.'
+      ? ' Da jaque y mantiene actividad.'
       : isCastling
-        ? ' Asegura al rey en el momento adecuado.'
+        ? ' Asegura al rey.'
         : isCapture && capturedName
-          ? ` Captura un ${capturedName.toLowerCase()} en condiciones favorables.`
+          ? ` Captura un ${capturedName.toLowerCase()}.`
           : '';
     return {
-      explanation: `Muy buena jugada.${extra} Solo cede ${lossPawns} peones respecto a la opción óptima (${evalAfterStr}).`,
-      tip: altRef ? `El motor prefería ligeramente ${altRef}.` : null,
-    };
-  }
-
-  if (classification === 'buena') {
-    return {
-      explanation: `${san} es sólida y jugable (pérdida de ${lossPawns} peones; evaluación ${evalAfterStr}).`,
+      explanation: `${san} es sólida y jugable.${extra} (Pérdida de ${lossPawns} peones; evaluación ${evalAfterStr}).`,
       tip: altRef ? `Una alternativa algo más precisa era ${altRef}.` : null,
     };
   }
@@ -770,6 +1041,7 @@ export function reviewSingleMoveDetailed(
   ply: number,
   initialMaterial: number,
   depthMode: ReviewDepth = 'standard',
+  sanHistoryBefore: string[] = [],
 ): ReviewMoveDetail {
   const turn = sim.turn;
   const moveNumber = sim.fullMoveNumber;
@@ -871,23 +1143,44 @@ export function reviewSingleMoveDetailed(
     (evalBefore >= 80 && evalAfter <= -80) ||
     (evalBefore <= -80 && evalAfter >= 80);
 
-  // Detect sacrifice-like brilliant move (moving a valuable piece onto a lower/empty square while winning)
-  const isSacrificeLike =
+  const bookCheck = isOpeningBookMove(sanHistoryBefore, san, sim.rows, sim.cols);
+  const sideEvalBefore = turn === 'w' ? evalBefore : -evalBefore;
+
+  // Gap to second-best move (used to make 'excelente' (!) and 'brillante' (!!) rare and meaningful)
+  const secondLine = beforeSnap.lines[1];
+  const gapToSecond = secondLine
+    ? Math.max(
+        0,
+        turn === 'w' ? evalBefore - secondLine.score : secondLine.score - evalBefore,
+      )
+    : 0;
+
+  // Real sacrifice check: after our move, an enemy piece of lower value can capture the piece we moved!
+  const isRealSacrifice =
     !isCheckmate &&
+    !bookCheck.inBook &&
     movedValue >= 320 &&
     capturedValue < movedValue - 120 &&
-    (isCheck || movedValue >= 500 || (swing * (turn === 'w' ? 1 : -1)) >= 80);
+    legalAfter.some((om) => {
+      if (om.to.r !== move.to.r || om.to.c !== move.to.c) return false;
+      const attackerVal = PIECE_VALUES[om.piece.type] ?? 0;
+      return attackerVal > 0 && attackerVal <= movedValue - 120;
+    });
 
   const classification = classifyMoveLoss(cpLoss, isBest, {
     legalCount,
     missedMate,
     allowedMate,
-    isSacrificeLike,
+    isBook: bookCheck.inBook,
+    isRealSacrifice,
+    evalBeforeSide: sideEvalBefore,
     evalAfterSide: sideEvalAfter,
+    gapToSecond,
+    leadFlipped,
   });
 
   const accuracy =
-    legalCount === 1
+    bookCheck.inBook || legalCount === 1
       ? 100
       : isCheckmate || isBest
         ? 100
@@ -914,6 +1207,8 @@ export function reviewSingleMoveDetailed(
     missedMate,
     allowedMate,
     legalCount,
+    openingName: bookCheck.opening?.name ?? null,
+    openingEco: bookCheck.opening?.eco ?? null,
   });
 
   return {
@@ -948,6 +1243,8 @@ export function reviewSingleMoveDetailed(
     leadFlipped,
     missedMate,
     allowedMate,
+    openingName: bookCheck.opening?.name ?? null,
+    openingEco: bookCheck.opening?.eco ?? null,
     explanation,
     tip,
   };
@@ -956,8 +1253,9 @@ export function reviewSingleMoveDetailed(
 function emptyCounts(): Record<MoveClassification, number> {
   return {
     brillante: 0,
-    mejor: 0,
     excelente: 0,
+    mejor: 0,
+    libro: 0,
     unica: 0,
     buena: 0,
     imprecision: 0,
@@ -1155,9 +1453,12 @@ export function quickAnalyzeMoveSeries(
   const initMat = countNonPawnMaterial(sim);
   const initEval = evaluatePosition(sim);
   const details: ReviewMoveDetail[] = [];
+  const sanHistoryBefore: string[] = [];
 
   for (let i = 0; i < historyMoves.length; i++) {
-    details.push(reviewSingleMoveDetailed(engine, sim, historyMoves[i], i + 1, initMat, 'fast'));
+    const detail = reviewSingleMoveDetailed(engine, sim, historyMoves[i], i + 1, initMat, 'fast', sanHistoryBefore);
+    details.push(detail);
+    sanHistoryBefore.push(detail.san);
   }
 
   const report = buildGameReviewReport(details, initEval, 'fast', initialState.rows, initialState.cols, true);

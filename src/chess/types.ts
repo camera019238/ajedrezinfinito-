@@ -71,8 +71,9 @@ export interface MoveRecord {
 
 export type MoveClassification =
   | 'brillante'
-  | 'mejor'
   | 'excelente'
+  | 'mejor'
+  | 'libro'
   | 'buena'
   | 'imprecision'
   | 'error'
@@ -115,6 +116,8 @@ export interface ReviewMoveDetail {
   leadFlipped: boolean;
   missedMate: boolean;
   allowedMate: boolean;
+  openingName?: string | null;
+  openingEco?: string | null;
   explanation: string;
   tip: string | null;
 }
@@ -374,4 +377,29 @@ export const PIECE_VALUES: Record<PieceType, number> = {
   a: 680,
   c: 820,
   k: 20000,
+};
+
+export type SecretHintStyle = 'dot' | 'corner' | 'tint';
+export type SecretHintDepth = 'fast' | 'std' | 'strong';
+
+export interface AdminSecretPerks {
+  secretGuideEnabled: boolean;
+  hintStyle: SecretHintStyle;
+  hintIntensity: 1 | 2 | 3;
+  hintDepth: SecretHintDepth;
+  unlockLiveAnalysis: boolean;
+  extraUndoEnabled: boolean;
+  subtleEvalCorner: boolean;
+  allowIllegalMoves: boolean;
+}
+
+export const DEFAULT_ADMIN_PERKS: AdminSecretPerks = {
+  secretGuideEnabled: false,
+  hintStyle: 'dot',
+  hintIntensity: 1,
+  hintDepth: 'std',
+  unlockLiveAnalysis: false,
+  extraUndoEnabled: false,
+  subtleEvalCorner: false,
+  allowIllegalMoves: false,
 };

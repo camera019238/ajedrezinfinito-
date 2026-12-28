@@ -841,6 +841,80 @@ export function makeMove(
   return { state: next, move: moveWithSan, san };
 }
 
+export function makeMoveForced(
+  state: GameState,
+  from: Coord,
+  to: Coord,
+  promotion?: PieceType,
+): { state: GameState; move: Move; san: string } | null {
+  if (from.r === to.r && from.c === to.c) return null;
+  if (
+    from.r < 0 ||
+    from.r >= state.rows ||
+    from.c < 0 ||
+    from.c >= state.cols ||
+    to.r < 0 ||
+    to.r >= state.rows ||
+    to.c < 0 ||
+    to.c >= state.cols
+  ) {
+    return null;
+  }
+
+  // If it happens to be legal, preserve full standard chess rules (castling, en passant, SAN)
+  const legalResult = makeMove(state, from, to, promotion);
+  if (legalResult) return legalResult;
+
+  const movingPiece = state.board[from.r]?.[from.c];
+  if (!movingPiece) return null;
+
+  const next = cloneGameState(state);
+  const captured = next.board[to.r]?.[to.c] ?? null;
+  const isPawnPromo =
+    movingPiece.type === 'p' &&
+    ((movingPiece.color === 'w' && to.r === 0) ||
+      (movingPiece.color === 'b' && to.r === next.rows - 1));
+  const promoType: PieceType | undefined = isPawnPromo ? (promotion || 'q') : undefined;
+
+  next.board[to.r][to.c] = {
+    type: promoType ?? movingPiece.type,
+    color: movingPiece.color,
+  };
+  next.board[from.r][from.c] = null;
+  next.enPassant = null;
+
+  const wasTurn = next.turn;
+  next.turn = oppositeColor(wasTurn);
+  if (wasTurn === 'b') next.fullMoveNumber += 1;
+  next.halfMoveClock = movingPiece.type === 'p' || captured ? 0 : next.halfMoveClock + 1;
+
+  const key = boardToPositionKey(next);
+  next.positionCounts[key] = (next.positionCounts[key] || 0) + 1;
+  updateGameStatus(next);
+
+  const piecePrefix = movingPiece.type === 'p' ? '' : movingPiece.type.toUpperCase();
+  const toSq = `${FILES[to.c] ?? 'a'}${next.rows - to.r}`;
+  const san = `${piecePrefix}${captured ? 'x' : ''}${toSq}${promoType ? `=${promoType.toUpperCase()}` : ''}*`;
+
+  const moveObj: Move = {
+    from,
+    to,
+    piece: movingPiece,
+    captured: captured ?? undefined,
+    promotion: promoType,
+    san,
+  };
+
+  next.history.push({
+    move: moveObj,
+    san,
+    fen: stateToFen(next),
+    timestamp: Date.now(),
+  });
+
+  return { state: next, move: moveObj, san };
+}
+
 export function makeMoveFast(state: GameState, move: Move): {
   prevCastling: CastlingRights;
   prevEnPassant: Coord | null;

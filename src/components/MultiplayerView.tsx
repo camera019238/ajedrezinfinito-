@@ -11,10 +11,11 @@ import {
   Microscope,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnalysisEngine, formatEval } from '../chess/analysis.ts';
 import { getCapturedPieces, parseFen } from '../chess/engine.ts';
 import { BOARD_PRESETS, generateChess960Fen } from '../chess/presets.ts';
 import { soundEngine } from '../chess/sounds.ts';
-import type { Color, Coord, GameState, PieceType, VisualSettings } from '../chess/types.ts';
+import type { AdminSecretPerks, Color, Coord, GameState, PieceType, VisualSettings } from '../chess/types.ts';
 import { TIME_CONTROLS } from '../chess/types.ts';
 import { ChessBoard } from './ChessBoard.tsx';
 
@@ -79,6 +80,8 @@ interface MultiplayerViewProps {
   onAnnouncement?: (msg: string) => void;
   onWsPacket?: (pkt: WsPacketLog) => void;
   onRemoteConfig?: (cfg: Record<string, unknown>) => void;
+  adminToken?: string | null;
+  secretPerks?: AdminSecretPerks;
 }
 
 function formatClock(ms: number): string {
@@ -96,8 +99,12 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
   onAnnouncement,
   onWsPacket,
   onRemoteConfig,
+  adminToken = null,
+  secretPerks,
 }) => {
   const wsRef = useRef<WebSocket | null>(null);
+  const mpSecretEngineRef = useRef<AnalysisEngine>(new AnalysisEngine());
+  const [mpSecretHint, setMpSecretHint] = useState<{ from: Coord; to: Coord; evalText: string } | null>(null);
   const [connected, setConnected] = useState(false);
   const [onlineCount, setOnlineCount] = useState(1);
   const [lobbyRooms, setLobbyRooms] = useState<RoomSummary[]>([]);
@@ -387,6 +394,62 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
     setChatText('');
   };
 
+  useEffect(() => {
+    const active =
+      Boolean(adminToken) &&
+      Boolean(secretPerks && (secretPerks.secretGuideEnabled || secretPerks.subtleEvalCorner)) &&
+      activeRoom !== null &&
+      myRole !== 'spectator' &&
+      (activeRoom.state.status === 'playing' || activeRoom.state.status === 'check') &&
+      activeRoom.state.turn === myRole;
+
+    if (!active || !activeRoom || !secretPerks) {
+      mpSecretEngineRef.current.abort();
+      setMpSecretHint(null);
+      return;
+    }
+
+    let cancelled = false;
+    const depth = secretPerks.hintDepth === 'fast' ? 1 : secretPerks.hintDepth === 'strong' ? 3 : 2;
+    const maxNodes = secretPerks.hintDepth === 'fast' ? 2800 : secretPerks.hintDepth === 'strong' ? 18000 : 7500;
+    const maxMs = secretPerks.hintDepth === 'fast' ? 30 : secretPerks.hintDepth === 'strong' ? 160 : 70;
+    const snapshot = activeRoom.state;
+
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      try {
+        const eng = mpSecretEngineRef.current;
+        eng.startSession();
+        const res = eng.analyzeDepth(snapshot, depth, 1, maxNodes, maxMs);
+        if (cancelled) return;
+        if (res.bestMove) {
+          setMpSecretHint({
+            from: res.bestMove.from,
+            to: res.bestMove.to,
+            evalText: formatEval(res.evalCp, res.mate),
+          });
+        } else {
+          setMpSecretHint(null);
+        }
+      } catch {
+        setMpSecretHint(null);
+      }
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      mpSecretEngineRef.current.abort();
+      clearTimeout(timer);
+    };
+  }, [
+    adminToken,
+    secretPerks,
+    activeRoom?.fen,
+    activeRoom?.state.status,
+    activeRoom?.state.turn,
+    myRole,
+  ]);
+
   if (activeRoom) {
     const flipped = myRole === 'b';
     const isGameOver = activeRoom.state.status !== 'playing' && activeRoom.state.status !== 'check';
@@ -497,6 +560,21 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
               interactive={myRole !== 'spectator' && !isGameOver}
               allowedColor={myRole === 'spectator' ? 'none' : myRole}
               onMove={handleMove}
+              secretHint={
+                adminToken && secretPerks?.secretGuideEnabled && mpSecretHint
+                  ? {
+                      from: mpSecretHint.from,
+                      to: mpSecretHint.to,
+                      style: secretPerks.hintStyle,
+                      intensity: secretPerks.hintIntensity,
+                    }
+                  : null
+              }
+              secretEvalText={
+                adminToken && secretPerks?.subtleEvalCorner && mpSecretHint
+                  ? mpSecretHint.evalText
+                  : null
+              }
             />
           </div>
 
@@ -588,12 +666,14 @@ export const MultiplayerView: React.FC<MultiplayerViewProps> = ({
                 <RotateCcw className="w-3.5 h-3.5" /> Revancha
               </button>
             )}
-            <button
-              onClick={() => onSendToAnalysis(parseFen(activeRoom.fen, activeRoom.rows, activeRoom.cols))}
-              className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
-            >
-              <Microscope className="w-3.5 h-3.5" /> Analizar
-            </button>
+            {(isGameOver || (Boolean(adminToken) && Boolean(secretPerks?.unlockLiveAnalysis))) && (
+              <button
+                onClick={() => onSendToAnalysis(parseFen(activeRoom.fen, activeRoom.rows, activeRoom.cols))}
+                className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
+              >
+                <Microscope className="w-3.5 h-3.5" /> Analizar
+              </button>
+            )}
           </div>
 
           {/* Move list */}

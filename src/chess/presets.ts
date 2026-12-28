@@ -107,10 +107,111 @@ export function generateChess960Fen(): string {
   return `${blackRank}/pppppppp/8/8/8/8/PPPPPPPP/${whiteRank} w KQkq - 0 1`;
 }
 
-export const BOT_LEVELS = [
-  { id: 'beginner', name: 'Principiante', elo: 600, depth: 1, randomness: 240, delayMs: 420 },
-  { id: 'casual', name: 'Aficionado', elo: 1000, depth: 2, randomness: 130, delayMs: 480 },
-  { id: 'intermediate', name: 'Intermedio', elo: 1400, depth: 2, randomness: 40, delayMs: 560 },
-  { id: 'advanced', name: 'Avanzado', elo: 1850, depth: 3, randomness: 12, delayMs: 650 },
-  { id: 'master', name: 'Maestro', elo: 2250, depth: 4, randomness: 0, delayMs: 750 },
+export interface BotLevel {
+  id: string;
+  name: string;
+  elo: number;
+  depth: number;
+  randomness: number;
+  blunderChance: number;
+  multiPv: number;
+  useQuiescence: boolean;
+  delayMs: number;
+  maxNodes: number;
+  maxMs: number;
+}
+
+export const BOT_LEVELS: BotLevel[] = [
+  {
+    id: 'novice',
+    name: 'Novato',
+    elo: 250,
+    depth: 0,
+    randomness: 900,
+    blunderChance: 0.62,
+    multiPv: 24,
+    useQuiescence: false,
+    delayMs: 360,
+    maxNodes: 800,
+    maxMs: 40,
+  },
+  {
+    id: 'starter',
+    name: 'Iniciante',
+    elo: 450,
+    depth: 1,
+    randomness: 560,
+    blunderChance: 0.36,
+    multiPv: 18,
+    useQuiescence: false,
+    delayMs: 400,
+    maxNodes: 1500,
+    maxMs: 55,
+  },
+  {
+    id: 'beginner',
+    name: 'Principiante',
+    elo: 700,
+    depth: 1,
+    randomness: 320,
+    blunderChance: 0.2,
+    multiPv: 12,
+    useQuiescence: false,
+    delayMs: 450,
+    maxNodes: 2500,
+    maxMs: 70,
+  },
+  {
+    id: 'casual',
+    name: 'Aficionado',
+    elo: 1000,
+    depth: 1,
+    randomness: 165,
+    blunderChance: 0.09,
+    multiPv: 8,
+    useQuiescence: true,
+    delayMs: 500,
+    maxNodes: 5000,
+    maxMs: 110,
+  },
+  {
+    id: 'intermediate',
+    name: 'Intermedio',
+    elo: 1350,
+    depth: 2,
+    randomness: 75,
+    blunderChance: 0.02,
+    multiPv: 5,
+    useQuiescence: true,
+    delayMs: 560,
+    maxNodes: 10000,
+    maxMs: 150,
+  },
+  {
+    id: 'advanced',
+    name: 'Avanzado',
+    elo: 1750,
+    depth: 2,
+    randomness: 20,
+    blunderChance: 0,
+    multiPv: 3,
+    useQuiescence: true,
+    delayMs: 620,
+    maxNodes: 18000,
+    maxMs: 240,
+  },
+  {
+    id: 'master',
+    name: 'Maestro',
+    elo: 2150,
+    depth: 3,
+    randomness: 4,
+    blunderChance: 0,
+    multiPv: 2,
+    useQuiescence: true,
+    delayMs: 700,
+    maxNodes: 35000,
+    maxMs: 420,
+  },
 ];
+

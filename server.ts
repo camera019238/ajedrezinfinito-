@@ -103,6 +103,16 @@ interface AdminPersistedStore {
     defaultAnimationMs: number;
     announcement: string;
   };
+  secretPerks: {
+    secretGuideEnabled: boolean;
+    hintStyle: 'dot' | 'corner' | 'tint';
+    hintIntensity: 1 | 2 | 3;
+    hintDepth: 'fast' | 'std' | 'strong';
+    unlockLiveAnalysis: boolean;
+    extraUndoEnabled: boolean;
+    subtleEvalCorner: boolean;
+    allowIllegalMoves: boolean;
+  };
 }
 
 const DEFAULT_ADMIN_CONFIG: AdminPersistedStore['config'] = {
@@ -114,7 +124,21 @@ const DEFAULT_ADMIN_CONFIG: AdminPersistedStore['config'] = {
   announcement: '',
 };
 
-let adminStore: AdminPersistedStore = { config: { ...DEFAULT_ADMIN_CONFIG } };
+const DEFAULT_SECRET_PERKS: AdminPersistedStore['secretPerks'] = {
+  secretGuideEnabled: false,
+  hintStyle: 'dot',
+  hintIntensity: 1,
+  hintDepth: 'std',
+  unlockLiveAnalysis: false,
+  extraUndoEnabled: false,
+  subtleEvalCorner: false,
+  allowIllegalMoves: false,
+};
+
+let adminStore: AdminPersistedStore = {
+  config: { ...DEFAULT_ADMIN_CONFIG },
+  secretPerks: { ...DEFAULT_SECRET_PERKS },
+};
 
 function loadAdminStore() {
   try {
@@ -126,11 +150,15 @@ function loadAdminStore() {
       adminStore = {
         ...parsed,
         config: { ...DEFAULT_ADMIN_CONFIG, ...parsed.config },
+        secretPerks: { ...DEFAULT_SECRET_PERKS, ...(parsed.secretPerks || {}) },
       };
     }
   } catch {
     // If key rotated or file unreadable, keep clean defaults in memory
-    adminStore = { config: { ...DEFAULT_ADMIN_CONFIG } };
+    adminStore = {
+      config: { ...DEFAULT_ADMIN_CONFIG },
+      secretPerks: { ...DEFAULT_SECRET_PERKS },
+    };
   }
 }
 
@@ -554,9 +582,32 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
       activeAdminSessions: activeSessions.size,
     },
     config: adminStore.config,
+    secretPerks: adminStore.secretPerks,
     rooms: Array.from(rooms.values()).map(serializeRoomSummary),
     auditLogs: auditLogs.slice(0, 60),
   });
+});
+
+app.post('/api/admin/secret-perks', requireAdmin, (req, res) => {
+  const body = req.body || {};
+  const sp = adminStore.secretPerks;
+  if (typeof body.secretGuideEnabled === 'boolean') sp.secretGuideEnabled = body.secretGuideEnabled;
+  if (body.hintStyle === 'dot' || body.hintStyle === 'corner' || body.hintStyle === 'tint') {
+    sp.hintStyle = body.hintStyle;
+  }
+  if (body.hintIntensity === 1 || body.hintIntensity === 2 || body.hintIntensity === 3) {
+    sp.hintIntensity = body.hintIntensity;
+  }
+  if (body.hintDepth === 'fast' || body.hintDepth === 'std' || body.hintDepth === 'strong') {
+    sp.hintDepth = body.hintDepth;
+  }
+  if (typeof body.unlockLiveAnalysis === 'boolean') sp.unlockLiveAnalysis = body.unlockLiveAnalysis;
+  if (typeof body.extraUndoEnabled === 'boolean') sp.extraUndoEnabled = body.extraUndoEnabled;
+  if (typeof body.subtleEvalCorner === 'boolean') sp.subtleEvalCorner = body.subtleEvalCorner;
+  if (typeof body.allowIllegalMoves === 'boolean') sp.allowIllegalMoves = body.allowIllegalMoves;
+  saveAdminStore();
+  logAudit('admin:private_update', 'Preferencias privadas actualizadas.', req.ip || 'unknown');
+  res.json({ ok: true, secretPerks: adminStore.secretPerks });
 });
 
 app.post('/api/admin/config', requireAdmin, (req, res) => {
@@ -645,7 +696,20 @@ app.post('/api/admin/devtools/clear-empty-rooms', requireAdmin, (req, res) => {
 
 // ==================== HTTP + WEBSOCKET SERVER ====================
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  try {
+    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    if (pathname === '/ws') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    }
+  } catch {
+    socket.destroy();
+  }
+});
 
 wss.on('error', (err) => {
   console.error('Error en WebSocketServer:', err.message);
@@ -1052,7 +1116,13 @@ async function start() {
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr:
+          process.env.DISABLE_HMR === 'true'
+            ? false
+            : { server, path: '/__vite_hmr' },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

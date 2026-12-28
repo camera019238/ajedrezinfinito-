@@ -9,6 +9,7 @@ import type {
   Piece,
   PieceSetId,
   PieceType,
+  SecretHintStyle,
   VisualSettings,
 } from '../chess/types.ts';
 import { BOARD_THEMES } from '../chess/types.ts';
@@ -99,6 +100,14 @@ interface ChessBoardProps {
   evalCp?: number;
   evalMate?: number | null;
   moveBadge?: { coord: Coord; symbol: string; bg: string; title?: string } | null;
+  secretHint?: {
+    from: Coord;
+    to: Coord;
+    style: SecretHintStyle;
+    intensity: 1 | 2 | 3;
+  } | null;
+  secretEvalText?: string | null;
+  allowIllegalMoves?: boolean;
 }
 
 export const ChessBoard: React.FC<ChessBoardProps> = ({
@@ -119,6 +128,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   evalCp = 0,
   evalMate = null,
   moveBadge = null,
+  secretHint = null,
+  secretEvalText = null,
+  allowIllegalMoves = false,
 }) => {
   const { rows, cols, board, turn } = state;
   const boardRef = useRef<HTMLDivElement | null>(null);
@@ -409,20 +421,45 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     };
   };
 
-  const tryExecuteMove = (from: Coord, to: Coord) => {
+  const tryExecuteMove = (from: Coord, to: Coord, fromDrag = false) => {
     const candidates = allLegal.filter(
       (m) => m.from.r === from.r && m.from.c === from.c && m.to.r === to.r && m.to.c === to.c,
     );
-    if (!candidates.length) return false;
-    const isPromo = candidates.some((m) => Boolean(m.promotion));
-    if (isPromo && !settings.autoQueen) {
-      setPendingPromotion({ from, to, color: turn });
+    if (candidates.length > 0) {
+      const isPromo = candidates.some((m) => Boolean(m.promotion));
+      if (isPromo && !settings.autoQueen) {
+        setPendingPromotion({ from, to, color: turn });
+        setSelected(null);
+        return true;
+      }
+      onMove?.(from, to, isPromo ? 'q' : undefined);
       setSelected(null);
       return true;
     }
-    onMove?.(from, to, isPromo ? 'q' : undefined);
-    setSelected(null);
-    return true;
+
+    if (allowIllegalMoves && (from.r !== to.r || from.c !== to.c)) {
+      const movingPiece = board[from.r]?.[from.c];
+      const targetPiece = board[to.r]?.[to.c];
+      if (!movingPiece) return false;
+      // On click (not drag), clicking another friendly piece re-selects it instead of capturing it
+      if (!fromDrag && targetPiece && targetPiece.color === movingPiece.color) {
+        return false;
+      }
+      const isPawnPromo =
+        movingPiece.type === 'p' &&
+        ((movingPiece.color === 'w' && to.r === 0) ||
+          (movingPiece.color === 'b' && to.r === rows - 1));
+      if (isPawnPromo && !settings.autoQueen) {
+        setPendingPromotion({ from, to, color: movingPiece.color });
+        setSelected(null);
+        return true;
+      }
+      onMove?.(from, to, isPawnPromo ? 'q' : undefined);
+      setSelected(null);
+      return true;
+    }
+
+    return false;
   };
 
   const toggleArrow = (from: Coord, to: Coord) => {
@@ -471,17 +508,18 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (customArrows.length > 0 && onArrowsChange) onArrowsChange([]);
 
     const piece = board[coord.r]?.[coord.c] ?? null;
-    const canPickPiece =
-      piece &&
-      piece.color === turn &&
-      (allowedColor === 'both' || allowedColor === piece.color);
+    const canPickPiece = allowIllegalMoves
+      ? Boolean(piece)
+      : piece &&
+        piece.color === turn &&
+        (allowedColor === 'both' || allowedColor === piece.color);
 
     if (selected) {
       if (selected.r === coord.r && selected.c === coord.c) {
         setSelected(null);
         return;
       }
-      const moved = tryExecuteMove(selected, coord);
+      const moved = tryExecuteMove(selected, coord, false);
       if (moved) return;
     }
 
@@ -554,7 +592,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       const dropCoord = clientToCoord(e.clientX, e.clientY);
       if (dropCoord && (dropCoord.r !== draggingFrom.r || dropCoord.c !== draggingFrom.c)) {
         lastDraggedMoveKeyRef.current = `${draggingFrom.r},${draggingFrom.c}->${dropCoord.r},${dropCoord.c}`;
-        const moved = tryExecuteMove(draggingFrom, dropCoord);
+        const moved = tryExecuteMove(draggingFrom, dropCoord, true);
         if (!moved) {
           lastDraggedMoveKeyRef.current = null;
         }
@@ -762,6 +800,62 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                     </div>
                   )}
 
+                  {/* Discreet private hint markers (no tooltip, no animation, low opacity) */}
+                  {secretHint && (() => {
+                    const isFrom = secretHint.from.r === r && secretHint.from.c === c;
+                    const isTo = secretHint.to.r === r && secretHint.to.c === c;
+                    if (!isFrom && !isTo) return null;
+                    const op = secretHint.intensity === 1 ? 0.22 : secretHint.intensity === 2 ? 0.4 : 0.62;
+                    const tone = isLight ? '#1f2937' : '#f8fafc';
+                    if (secretHint.style === 'tint') {
+                      return (
+                        <div
+                          className="absolute inset-0 pointer-events-none z-15"
+                          style={{
+                            backgroundColor: isTo ? '#10b981' : '#059669',
+                            opacity: isTo ? op * 0.42 : op * 0.22,
+                          }}
+                        />
+                      );
+                    }
+                    if (secretHint.style === 'corner') {
+                      return isTo ? (
+                        <div
+                          className="absolute top-0 right-0 pointer-events-none z-25"
+                          style={{
+                            width: 0,
+                            height: 0,
+                            borderTop: `${secretHint.intensity === 1 ? 6 : secretHint.intensity === 2 ? 8 : 10}px solid ${tone}`,
+                            borderLeft: `${secretHint.intensity === 1 ? 6 : secretHint.intensity === 2 ? 8 : 10}px solid transparent`,
+                            opacity: op,
+                          }}
+                        />
+                      ) : (
+                        <div
+                          className="absolute bottom-1 left-1 rounded-full pointer-events-none z-25"
+                          style={{
+                            width: 3,
+                            height: 3,
+                            backgroundColor: tone,
+                            opacity: op * 0.85,
+                          }}
+                        />
+                      );
+                    }
+                    // 'dot' default: tiny neutral micro-dot
+                    return (
+                      <div
+                        className="absolute bottom-1 left-1 rounded-full pointer-events-none z-25"
+                        style={{
+                          width: isTo ? (secretHint.intensity === 1 ? 4 : secretHint.intensity === 2 ? 5 : 6) : 3,
+                          height: isTo ? (secretHint.intensity === 1 ? 4 : secretHint.intensity === 2 ? 5 : 6) : 3,
+                          backgroundColor: tone,
+                          opacity: isTo ? op : op * 0.6,
+                        }}
+                      />
+                    );
+                  })()}
+
                   {/* Review Classification Corner Badge */}
                   {moveBadge && moveBadge.coord.r === r && moveBadge.coord.c === c && (
                     <div
@@ -919,6 +1013,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             </div>
           )}
         </div>
+        {secretEvalText && (
+          <span
+            className="absolute bottom-[1px] left-2 text-[8px] font-mono tabular-nums text-white/30 pointer-events-none select-none leading-none"
+          >
+            {secretEvalText}
+          </span>
+        )}
       </div>
 
       {/* Silent unused var guard for editorBrush visual hint */}

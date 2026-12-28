@@ -4,23 +4,27 @@ interface EvalSparklineProps {
   evals: number[];
   activePly: number;
   onSelectPly: (ply: number) => void;
+  compact?: boolean;
 }
 
 export const EvalSparkline: React.FC<EvalSparklineProps> = ({
   evals,
   activePly,
   onSelectPly,
+  compact = false,
 }) => {
   if (evals.length < 2) {
     return (
-      <div className="h-20 flex items-center justify-center text-xs text-neutral-500 dark:text-neutral-400 border border-black/8 dark:border-white/8 rounded-lg">
-        Juega o ejecuta la revisión de partida para ver la curva de ventaja.
+      <div
+        className={`${compact ? 'h-12' : 'h-20'} flex items-center justify-center text-[11px] text-neutral-500 dark:text-neutral-400 border border-black/8 dark:border-white/8 rounded-lg px-2 text-center`}
+      >
+        Pulsa «Revisar partida» para ver la curva de ventaja.
       </div>
     );
   }
 
   const w = 320;
-  const h = 80;
+  const h = compact ? 52 : 80;
   const midY = h / 2;
 
   const mapY = (cp: number) => {
@@ -42,7 +46,7 @@ export const EvalSparkline: React.FC<EvalSparklineProps> = ({
     <div className="relative w-full border border-black/10 dark:border-white/10 rounded-lg overflow-hidden bg-neutral-900/90">
       <svg
         viewBox={`0 0 ${w} ${h}`}
-        className="w-full h-20 block cursor-pointer"
+        className={`w-full ${compact ? 'h-12' : 'h-20'} block cursor-pointer`}
         preserveAspectRatio="none"
         onClick={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();

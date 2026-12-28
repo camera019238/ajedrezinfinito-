@@ -1,4 +1,5 @@
 import {
+  BookOpen,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
@@ -6,8 +7,10 @@ import {
   ClipboardCheck,
   Copy,
   Download,
+  Flag,
   FlipVertical2,
   History,
+  Lock,
   Microscope,
   Palette,
   Pause,
@@ -27,9 +30,11 @@ import {
   AnalysisEngine,
   CLASSIFICATION_META,
   buildGameReviewReport,
+  detectOpening,
   evaluatePosition,
   formatEval,
   getInitialNonPawnMaterial,
+  getOpeningBookCandidates,
   reviewSingleMoveDetailed,
 } from './chess/analysis.ts';
 import {
@@ -37,14 +42,18 @@ import {
   cloneStateWithoutHistory,
   createStandardState,
   exportPgn,
+  formatMoveSan,
   getCapturedPieces,
+  getLegalMoves,
   makeMove,
+  makeMoveForced,
   parseFen,
   stateToFen,
 } from './chess/engine.ts';
 import { BOT_LEVELS } from './chess/presets.ts';
 import { soundEngine } from './chess/sounds.ts';
 import type {
+  AdminSecretPerks,
   AnalysisSnapshot,
   Arrow,
   Color,
@@ -57,9 +66,10 @@ import type {
   ReviewMoveDetail,
   VisualSettings,
 } from './chess/types.ts';
-import { DEFAULT_VISUAL_SETTINGS } from './chess/types.ts';
+import { DEFAULT_ADMIN_PERKS, DEFAULT_VISUAL_SETTINGS } from './chess/types.ts';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
 import { BoardEditorView } from './components/BoardEditorView.tsx';
+import { BoardFitFrame } from './components/BoardFitFrame.tsx';
 import { ChessBoard } from './components/ChessBoard.tsx';
 import { EvalSparkline } from './components/EvalSparkline.tsx';
 import { GameReviewView } from './components/GameReviewView.tsx';
@@ -69,6 +79,7 @@ import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 
 type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
+type DockTab = 'analysis' | 'moves' | 'bot' | 'saved';
 
 interface SavedGame {
   id: string;
@@ -111,6 +122,7 @@ export default function App() {
   const [settings, setSettings] = useState<VisualSettings>(loadSettings);
   const [activeTab, setActiveTab] = useState<AppTab>('play');
   const [customizeSubTab, setCustomizeSubTab] = useState<'editor' | 'visuals'>('editor');
+  const [dockTab, setDockTab] = useState<DockTab>('analysis');
 
   // Core game & navigation state
   const [initialState, setInitialState] = useState<GameState>(() => createStandardState());
@@ -118,7 +130,7 @@ export default function App() {
   const [viewPly, setViewPly] = useState<number>(0); // 0 = initial, history.length = latest
   const [playMode, setPlayMode] = useState<PlayMode>('bot');
   const [playerColor, setPlayerColor] = useState<Color>('w');
-  const [botLevelId, setBotLevelId] = useState('intermediate');
+  const [botLevelId, setBotLevelId] = useState('starter');
   const [flipped, setFlipped] = useState(false);
   const [drawMode, setDrawMode] = useState(false);
   const [customArrows, setCustomArrows] = useState<Arrow[]>([]);
@@ -135,8 +147,18 @@ export default function App() {
   const [reviewing, setReviewing] = useState(false);
   const [reviewProgress, setReviewProgress] = useState<{ done: number; total: number } | null>(null);
   const engineRef = useRef<AnalysisEngine>(new AnalysisEngine());
+  const secretEngineRef = useRef<AnalysisEngine>(new AnalysisEngine());
   const analysisTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reviewCancelRef = useRef(false);
+
+  // Authenticated Admin session & secret perks (memory only — never localStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminPerks, setAdminPerks] = useState<AdminSecretPerks>(DEFAULT_ADMIN_PERKS);
+  const [secretHint, setSecretHint] = useState<{
+    from: Coord;
+    to: Coord;
+    evalText: string;
+  } | null>(null);
 
   // History archive
   const [savedGames, setSavedGames] = useState<SavedGame[]>(loadSavedGames);
@@ -211,6 +233,47 @@ export default function App() {
     }
   }, [liveState, initialState, viewPly]);
 
+  const currentOpening = useMemo(
+    () =>
+      detectOpening(
+        displayedState.history.map((h) => h.san),
+        displayedState.rows,
+        displayedState.cols,
+      ),
+    [displayedState.history, displayedState.rows, displayedState.cols],
+  );
+
+  const bookCandidates = useMemo(
+    () =>
+      getOpeningBookCandidates(
+        displayedState.history.map((h) => h.san),
+        displayedState.rows,
+        displayedState.cols,
+      ),
+    [displayedState.history, displayedState.rows, displayedState.cols],
+  );
+
+  // Analysis lock: only available when game ends (or no moves yet), unless admin overrides
+  const isLiveGameFinished =
+    liveState.status === 'checkmate' ||
+    liveState.status === 'stalemate' ||
+    liveState.status === 'resigned' ||
+    liveState.status === 'timeout' ||
+    liveState.status.startsWith('draw');
+
+  const isGameInProgress =
+    (liveState.status === 'playing' || liveState.status === 'check') &&
+    liveState.history.length > 0;
+
+  const adminUnlockedAnalysis = Boolean(adminToken && adminPerks.unlockLiveAnalysis);
+  const canUseLiveAnalysis = !isGameInProgress || isLiveGameFinished || adminUnlockedAnalysis;
+  const canUndoNow =
+    liveState.history.length > 0 &&
+    (playMode !== 'bot' ||
+      !isGameInProgress ||
+      isLiveGameFinished ||
+      Boolean(adminToken && adminPerks.extraUndoEnabled));
+
   const updateSettings = useCallback((patch: Partial<VisualSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
@@ -280,7 +343,10 @@ export default function App() {
     (from: Coord, to: Coord, promotion?: PieceType) => {
       // Allow branching from historical ply in analysis mode
       const baseState = viewPly < liveState.history.length ? displayedState : liveState;
-      const result = makeMove(baseState, from, to, promotion);
+      const allowFree = Boolean(adminToken && adminPerks.allowIllegalMoves);
+      const result = allowFree
+        ? makeMoveForced(baseState, from, to, promotion)
+        : makeMove(baseState, from, to, promotion);
       if (!result) return;
 
       setLiveState(result.state);
@@ -316,6 +382,8 @@ export default function App() {
       settings.flipOnTurnLocal,
       archiveCurrentGame,
       initialState,
+      adminToken,
+      adminPerks.allowIllegalMoves,
     ],
   );
 
@@ -326,12 +394,18 @@ export default function App() {
     if (liveState.status !== 'playing' && liveState.status !== 'check') return;
     if (liveState.turn === playerColor) return;
 
-    const bot = BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[2];
+    const bot = BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[1];
     setBotThinking(true);
     const timer = setTimeout(() => {
       try {
         const botEngine = new AnalysisEngine();
-        const pick = botEngine.pickBotMove(liveState, bot.depth, bot.randomness);
+        const pick = botEngine.pickBotMove(liveState, bot.depth, bot.randomness, {
+          blunderChance: bot.blunderChance,
+          multiPv: bot.multiPv,
+          useQuiescence: bot.useQuiescence,
+          maxNodes: bot.maxNodes,
+          maxMs: bot.maxMs,
+        });
         setBotThinking(false);
         if (pick) {
           const res = makeMove(liveState, pick.move.from, pick.move.to, pick.move.promotion);
@@ -375,13 +449,14 @@ export default function App() {
     initialState,
   ]);
 
-  // Infinite Depth-Iterative Analysis Loop (strictly time-sliced & safe)
+  // Infinite Depth-Iterative Analysis Loop (strictly gated until game finishes or admin override)
   useEffect(() => {
     const shouldRun =
-      analysisRunning && (activeTab === 'analysis' || activeTab === 'play');
+      canUseLiveAnalysis && analysisRunning && (activeTab === 'analysis' || activeTab === 'play');
     if (!shouldRun) {
       engineRef.current.abort();
       if (analysisTimerRef.current) clearTimeout(analysisTimerRef.current);
+      if (!canUseLiveAnalysis) setAnalysisSnap(null);
       return;
     }
 
@@ -423,14 +498,79 @@ export default function App() {
       engine.abort();
       if (analysisTimerRef.current) clearTimeout(analysisTimerRef.current);
     };
-  }, [analysisRunning, activeTab, displayedState]);
+  }, [canUseLiveAnalysis, analysisRunning, activeTab, displayedState]);
 
-  // Auto-enable analysis when switching to Análisis tab
+  // Secret Admin Guide Bot (runs silently only when authenticated admin enables it)
+  useEffect(() => {
+    const active =
+      Boolean(adminToken) &&
+      (adminPerks.secretGuideEnabled || adminPerks.subtleEvalCorner) &&
+      (activeTab === 'play' || activeTab === 'analysis') &&
+      (displayedState.status === 'playing' || displayedState.status === 'check') &&
+      (playMode !== 'bot' || displayedState.turn === playerColor) &&
+      viewPly === liveState.history.length;
+
+    if (!active) {
+      secretEngineRef.current.abort();
+      setSecretHint(null);
+      return;
+    }
+
+    let cancelled = false;
+    const depth = adminPerks.hintDepth === 'fast' ? 1 : adminPerks.hintDepth === 'strong' ? 3 : 2;
+    const maxNodes = adminPerks.hintDepth === 'fast' ? 2800 : adminPerks.hintDepth === 'strong' ? 18000 : 7500;
+    const maxMs = adminPerks.hintDepth === 'fast' ? 30 : adminPerks.hintDepth === 'strong' ? 160 : 70;
+
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      try {
+        const eng = secretEngineRef.current;
+        eng.startSession();
+        const snap = eng.analyzeDepth(displayedState, depth, 1, maxNodes, maxMs);
+        if (cancelled) return;
+        if (snap.bestMove) {
+          setSecretHint({
+            from: snap.bestMove.from,
+            to: snap.bestMove.to,
+            evalText: formatEval(snap.evalCp, snap.mate),
+          });
+        } else {
+          setSecretHint(null);
+        }
+      } catch {
+        setSecretHint(null);
+      }
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      secretEngineRef.current.abort();
+      clearTimeout(timer);
+    };
+  }, [
+    adminToken,
+    adminPerks.secretGuideEnabled,
+    adminPerks.subtleEvalCorner,
+    adminPerks.hintDepth,
+    activeTab,
+    displayedState,
+    playMode,
+    playerColor,
+    viewPly,
+    liveState.history.length,
+  ]);
+
+  // Auto-enable analysis when switching to Análisis tab (only if allowed)
   const switchTab = (tab: AppTab) => {
     setActiveTab(tab);
     if (tab === 'analysis') {
-      setPlayMode('analysis');
-      setAnalysisRunning(true);
+      if (canUseLiveAnalysis) {
+        setPlayMode('analysis');
+        setAnalysisRunning(true);
+      } else {
+        setDockTab('analysis');
+        showToast('El análisis se desbloquea al terminar la partida.');
+      }
     } else if (tab === 'admin') {
       setWsPackets([...wsPacketsRef.current]);
     }
@@ -460,6 +600,10 @@ export default function App() {
   );
 
   const handleUndoMove = () => {
+    if (!canUndoNow) {
+      showToast('Retroceder no está disponible durante la partida contra el bot.');
+      return;
+    }
     if (liveState.history.length === 0) return;
     const stepsBack = playMode === 'bot' && liveState.history.length >= 2 && liveState.turn === playerColor ? 2 : 1;
     const targetPly = Math.max(0, liveState.history.length - stepsBack);
@@ -475,6 +619,35 @@ export default function App() {
     }
     setAnalysisSnap(null);
   };
+
+  const handleResign = useCallback(() => {
+    if (!isGameInProgress || isLiveGameFinished) return;
+    const next = cloneGameState(liveState);
+    const loser: Color = playMode === 'bot' ? playerColor : next.turn;
+    next.status = 'resigned';
+    next.winner = loser === 'w' ? 'b' : 'w';
+    setLiveState(next);
+    setViewPly(next.history.length);
+    setBotThinking(false);
+    setAnalysisSnap(null);
+    archiveCurrentGame(next, initialState);
+    if (settings.soundEnabled) {
+      soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+    }
+    showToast('Partida finalizada. Análisis y revisión desbloqueados.');
+  }, [
+    isGameInProgress,
+    isLiveGameFinished,
+    liveState,
+    playMode,
+    playerColor,
+    archiveCurrentGame,
+    initialState,
+    settings.soundEnabled,
+    settings.soundPack,
+    settings.soundVolume,
+    showToast,
+  ]);
 
   const cancelGameReview = useCallback(() => {
     reviewCancelRef.current = true;
@@ -538,6 +711,7 @@ export default function App() {
         }
 
         try {
+          const sanHistoryBefore = targetFinal.history.slice(0, idx).map((h) => h.san);
           const detail = reviewSingleMoveDetailed(
             engine,
             sim,
@@ -545,6 +719,7 @@ export default function App() {
             idx + 1,
             initMaterial,
             depth,
+            sanHistoryBefore,
           );
           details.push(detail);
           evals.push(detail.evalAfter);
@@ -594,12 +769,13 @@ export default function App() {
       else if (e.key.toLowerCase() === 'f') setFlipped((f) => !f);
       else if (e.key === ' ' && activeTab !== 'review') {
         e.preventDefault();
-        setAnalysisRunning((r) => !r);
+        if (canUseLiveAnalysis) setAnalysisRunning((r) => !r);
+        else showToast('El análisis se desbloquea al terminar la partida.');
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeTab, liveState.history.length]);
+  }, [activeTab, liveState.history.length, canUseLiveAnalysis, showToast]);
 
   const handleSavePgn = () => {
     const pgn = exportPgn(liveState);
@@ -619,6 +795,12 @@ export default function App() {
     const s = displayedState.status;
     if (s === 'checkmate') {
       return `Jaque mate · Ganan ${displayedState.winner === 'w' ? 'Blancas' : 'Negras'}`;
+    }
+    if (s === 'resigned') {
+      return `Rendición · Ganan ${displayedState.winner === 'w' ? 'Blancas' : 'Negras'}`;
+    }
+    if (s === 'timeout') {
+      return `Tiempo agotado · Ganan ${displayedState.winner === 'w' ? 'Blancas' : 'Negras'}`;
     }
     if (s === 'stalemate') return 'Tablas por ahogado';
     if (s === 'draw_repetition') return 'Tablas por repetición';
@@ -648,14 +830,20 @@ export default function App() {
     { id: 'admin', label: 'Admin', mobileLabel: 'Admin', Icon: Shield },
   ];
 
+  const isLockedViewport = activeTab === 'play' || activeTab === 'analysis' || activeTab === 'review';
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#f6f5f2] dark:bg-[#121417] text-[#141619] dark:text-[#f2f4f7] transition-colors duration-200">
+    <div
+      className={`${
+        isLockedViewport ? 'h-[100dvh] overflow-hidden' : 'min-h-screen'
+      } flex flex-col bg-[#f6f5f2] dark:bg-[#121417] text-[#141619] dark:text-[#f2f4f7] transition-colors duration-200`}
+    >
       {/* Top Bar Contract: 3 zones (Wordmark — Nav Links — Primary Action) */}
-      <header className="sticky top-0 z-30 h-14 bg-[#f6f5f2]/92 dark:bg-[#121417]/92 backdrop-blur-md border-b border-black/10 dark:border-white/10">
-        <div className="max-w-7xl h-full mx-auto px-4 sm:px-6 flex items-center justify-between gap-8">
+      <header className="shrink-0 z-30 h-12 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-b border-black/10 dark:border-white/10">
+        <div className="max-w-7xl h-full mx-auto px-3 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
           <button
             onClick={() => switchTab('play')}
-            className="font-display text-lg sm:text-xl font-semibold tracking-tight whitespace-nowrap shrink-0 text-left"
+            className="font-display text-base sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left"
           >
             Ajedrez Infinito
           </button>
@@ -685,7 +873,7 @@ export default function App() {
                 startNewStandardGame(undefined, 'bot');
                 setActiveTab('play');
               }}
-              className="min-h-[38px] px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+              className="min-h-[34px] px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
             >
               Nueva partida
             </button>
@@ -695,12 +883,12 @@ export default function App() {
 
       {/* Global Admin Announcement Banner */}
       {announcement && (
-        <div className="bg-emerald-700 text-white text-xs px-4 py-2">
+        <div className="shrink-0 bg-emerald-700 text-white text-xs px-4 py-1.5">
           <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
-            <span>{announcement}</span>
+            <span className="truncate">{announcement}</span>
             <button
               onClick={() => setAnnouncement(null)}
-              className="p-0.5 hover:opacity-80"
+              className="p-0.5 hover:opacity-80 shrink-0"
               aria-label="Cerrar aviso"
             >
               <X className="w-3.5 h-3.5" />
@@ -710,210 +898,243 @@ export default function App() {
       )}
 
       {/* Main Content */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 pt-4 pb-24 md:pb-10">
+      <main
+        className={`flex-1 w-full max-w-6xl mx-auto ${
+          isLockedViewport
+            ? 'min-h-0 flex flex-col overflow-hidden px-2 sm:px-4 pt-2 pb-2'
+            : 'px-3 sm:px-6 pt-4 pb-24 md:pb-8'
+        }`}
+      >
         {isPlayOrAnalysis && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
-            {/* Board Column */}
-            <div className="lg:col-span-7 xl:col-span-8 flex flex-col gap-2.5">
-              {/* Top Mode / Info Strip */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1 p-1 rounded-lg bg-black/5 dark:bg-white/5">
-                  {(
-                    [
-                      { id: 'bot', label: 'Contra motor' },
-                      { id: 'local', label: '2 jugadores' },
-                      { id: 'analysis', label: 'Análisis libre' },
-                    ] as const
-                  ).map((m) => (
+          <div className="flex-1 min-h-0 flex flex-col gap-2 overflow-hidden">
+            {/* Compact Top Mode & Status Bar */}
+            <div className="shrink-0 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/5 dark:bg-white/5 overflow-x-auto">
+                {(
+                  [
+                    { id: 'bot', label: 'Motor' },
+                    { id: 'local', label: '2 jug.' },
+                    { id: 'analysis', label: 'Análisis' },
+                  ] as const
+                ).map((m) => {
+                  const locked = m.id === 'analysis' && !canUseLiveAnalysis;
+                  return (
                     <button
                       key={m.id}
                       onClick={() => {
+                        if (locked) {
+                          showToast('El análisis se desbloquea al terminar la partida.');
+                          setDockTab('analysis');
+                          return;
+                        }
                         setPlayMode(m.id);
-                        if (m.id === 'analysis') setAnalysisRunning(true);
+                        if (m.id === 'analysis') {
+                          setAnalysisRunning(true);
+                          setDockTab('analysis');
+                        }
                       }}
-                      className={`min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      className={`min-h-[30px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 ${
                         playMode === m.id
                           ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+                          : locked
+                            ? 'text-neutral-400 dark:text-neutral-500'
+                            : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {locked && <Lock className="w-3 h-3" />}
+                      {m.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-neutral-600 dark:text-neutral-400 min-w-0">
+                {playMode === 'bot' && (
+                  <button
+                    onClick={() => setDockTab('bot')}
+                    className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0"
+                    title="Cambiar nivel del bot"
+                  >
+                    {(BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[1]).name}{' '}
+                    {(BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[1]).elo}
+                  </button>
+                )}
+                {playMode === 'bot' && <span aria-hidden="true">·</span>}
+                <span className="font-mono font-semibold text-neutral-900 dark:text-white tabular-nums shrink-0 hidden sm:inline">
+                  {displayedState.cols}×{displayedState.rows}
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline">·</span>
+                <span className="truncate">{statusText}</span>
+              </div>
+            </div>
+
+            {/* TOP ZONE: Auto-Fitting ChessBoard */}
+            <BoardFitFrame
+              rows={displayedState.rows}
+              cols={displayedState.cols}
+              showEvalBar={canUseLiveAnalysis && settings.showEvalBar}
+            >
+              <ChessBoard
+                state={displayedState}
+                settings={{
+                  ...settings,
+                  showEvalBar: canUseLiveAnalysis && settings.showEvalBar,
+                  showBestMoveArrow: canUseLiveAnalysis && settings.showBestMoveArrow,
+                }}
+                flipped={flipped}
+                interactive={displayedState.status === 'playing' || displayedState.status === 'check'}
+                allowedColor={
+                  playMode === 'bot'
+                    ? viewPly < liveState.history.length
+                      ? 'both'
+                      : playerColor
+                    : 'both'
+                }
+                bestMove={canUseLiveAnalysis && analysisRunning ? analysisSnap?.bestMove ?? null : null}
+                customArrows={customArrows}
+                onArrowsChange={setCustomArrows}
+                onMove={handleUserMove}
+                drawMode={drawMode}
+                evalCp={canUseLiveAnalysis ? currentEvalCp : 0}
+                evalMate={canUseLiveAnalysis ? currentEvalMate : null}
+                secretHint={
+                  adminToken && adminPerks.secretGuideEnabled && secretHint
+                    ? {
+                        from: secretHint.from,
+                        to: secretHint.to,
+                        style: adminPerks.hintStyle,
+                        intensity: adminPerks.hintIntensity,
+                      }
+                    : null
+                }
+                secretEvalText={
+                  adminToken && adminPerks.subtleEvalCorner && secretHint
+                    ? secretHint.evalText
+                    : null
+                }
+                allowIllegalMoves={Boolean(adminToken && adminPerks.allowIllegalMoves)}
+              />
+            </BoardFitFrame>
+
+            {/* Compact Playback & Quick Actions Strip */}
+            <div className="shrink-0 flex items-center justify-between gap-1.5 max-w-3xl w-full mx-auto">
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => setViewPly(0)}
+                  disabled={viewPly === 0}
+                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  aria-label="Inicio"
+                >
+                  <ChevronFirst className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setViewPly((p) => Math.max(0, p - 1))}
+                  disabled={viewPly === 0}
+                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  aria-label="Jugada anterior"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setViewPly((p) => Math.min(liveState.history.length, p + 1))}
+                  disabled={viewPly >= liveState.history.length}
+                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  aria-label="Jugada siguiente"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <button
+                  onClick={() => setViewPly(liveState.history.length)}
+                  disabled={viewPly >= liveState.history.length}
+                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  aria-label="Final"
+                >
+                  <ChevronLast className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={() => setFlipped((f) => !f)}
+                  className="min-w-[34px] h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1 text-xs font-medium"
+                  title="Girar tablero (tecla F)"
+                >
+                  <FlipVertical2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Girar</span>
+                </button>
+                <button
+                  onClick={() => setDrawMode((d) => !d)}
+                  className={`min-w-[34px] h-[34px] px-2 rounded-lg border flex items-center gap-1 text-xs font-medium transition-colors ${
+                    drawMode
+                      ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                      : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
+                  }`}
+                  title="Dibujar flechas"
+                >
+                  <PenTool className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Flechas</span>
+                </button>
+                <button
+                  onClick={handleUndoMove}
+                  disabled={!canUndoNow}
+                  className="min-w-[34px] h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center gap-1 text-xs font-medium"
+                  title="Deshacer jugada"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Deshacer</span>
+                </button>
+                {isGameInProgress && !isLiveGameFinished && (
+                  <button
+                    onClick={handleResign}
+                    className="min-w-[34px] h-[34px] px-2 rounded-lg border border-red-500/30 text-red-700 dark:text-red-300 hover:bg-red-500/10 flex items-center gap-1 text-xs font-medium"
+                    title="Rendirse y desbloquear análisis"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Rendirse</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => startNewStandardGame(initialState)}
+                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center"
+                  title="Reiniciar esta posición"
+                  aria-label="Reiniciar posición"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* BOTTOM ZONE: Compact Tabbed Analysis Panel */}
+            <section className="shrink-0 h-[34%] sm:h-[32%] min-h-[162px] max-h-[250px] max-w-4xl w-full mx-auto bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex flex-col overflow-hidden">
+              {/* Dock Tab Bar */}
+              <div className="shrink-0 flex items-center justify-between gap-2 px-2 py-1 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
+                <div className="flex items-center gap-0.5 overflow-x-auto">
+                  {(
+                    [
+                      { id: 'analysis', label: 'Análisis' },
+                      { id: 'moves', label: `Jugadas (${liveState.history.length})` },
+                      ...(playMode === 'bot' ? ([{ id: 'bot', label: 'Motor' }] as const) : []),
+                      ...(savedGames.length > 0 ? ([{ id: 'saved', label: 'Guardadas' }] as const) : []),
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => setDockTab(t.id)}
+                      className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        dockTab === t.id
+                          ? 'bg-emerald-700/12 text-emerald-800 dark:text-emerald-300'
                           : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
                       }`}
                     >
-                      {m.label}
+                      {t.label}
                     </button>
                   ))}
                 </div>
 
-                <div className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-400">
-                  <span className="font-mono font-semibold text-neutral-900 dark:text-white tabular-nums">
-                    {displayedState.cols}×{displayedState.rows}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>{statusText}</span>
-                </div>
-              </div>
-
-              {/* Interactive Board */}
-              <div className="max-w-[660px] w-full mx-auto">
-                <ChessBoard
-                  state={displayedState}
-                  settings={settings}
-                  flipped={flipped}
-                  interactive={displayedState.status === 'playing' || displayedState.status === 'check'}
-                  allowedColor={
-                    playMode === 'bot'
-                      ? viewPly < liveState.history.length
-                        ? 'both'
-                        : playerColor
-                      : 'both'
-                  }
-                  bestMove={analysisRunning ? analysisSnap?.bestMove ?? null : null}
-                  customArrows={customArrows}
-                  onArrowsChange={setCustomArrows}
-                  onMove={handleUserMove}
-                  drawMode={drawMode}
-                  evalCp={currentEvalCp}
-                  evalMate={currentEvalMate}
-                />
-              </div>
-
-              {/* Material & Quick Board Controls */}
-              <div className="max-w-[660px] w-full mx-auto flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => setViewPly(0)}
-                    disabled={viewPly === 0}
-                    className="min-w-[40px] min-h-[40px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
-                    aria-label="Inicio"
-                  >
-                    <ChevronFirst className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setViewPly((p) => Math.max(0, p - 1))}
-                    disabled={viewPly === 0}
-                    className="min-w-[40px] min-h-[40px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
-                    aria-label="Jugada anterior"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setViewPly((p) => Math.min(liveState.history.length, p + 1))}
-                    disabled={viewPly >= liveState.history.length}
-                    className="min-w-[40px] min-h-[40px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
-                    aria-label="Jugada siguiente"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => setViewPly(liveState.history.length)}
-                    disabled={viewPly >= liveState.history.length}
-                    className="min-w-[40px] min-h-[40px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
-                    aria-label="Final"
-                  >
-                    <ChevronLast className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => setFlipped((f) => !f)}
-                    className="min-w-[40px] min-h-[40px] px-2.5 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1.5 text-xs font-medium"
-                    title="Girar tablero (tecla F)"
-                  >
-                    <FlipVertical2 className="w-4 h-4" />
-                    <span className="hidden sm:inline">Girar</span>
-                  </button>
-                  <button
-                    onClick={() => setDrawMode((d) => !d)}
-                    className={`min-w-[40px] min-h-[40px] px-2.5 rounded-lg border flex items-center gap-1.5 text-xs font-medium transition-colors ${
-                      drawMode
-                        ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                        : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
-                    }`}
-                    title="Dibujar flechas y casillas (útil en móvil)"
-                  >
-                    <PenTool className="w-4 h-4" />
-                    <span className="hidden sm:inline">Flechas</span>
-                  </button>
-                  <button
-                    onClick={handleUndoMove}
-                    disabled={liveState.history.length === 0}
-                    className="min-w-[40px] min-h-[40px] px-2.5 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center gap-1.5 text-xs font-medium"
-                    title="Deshacer jugada"
-                  >
-                    <Undo2 className="w-4 h-4" />
-                    <span className="hidden sm:inline">Deshacer</span>
-                  </button>
-                  <button
-                    onClick={() => startNewStandardGame(initialState)}
-                    className="min-w-[40px] min-h-[40px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center"
-                    title="Reiniciar esta posición"
-                    aria-label="Reiniciar posición"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Side Panel: Engine Analysis, Controls, Moves & History */}
-            <aside className="lg:col-span-5 xl:col-span-4 space-y-4">
-              {/* Bot Settings when playing vs engine */}
-              {playMode === 'bot' && (
-                <div className="bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm font-semibold">Oponente motor</h2>
-                    <div className="flex p-0.5 rounded-md bg-black/5 dark:bg-white/5 text-xs">
-                      {(['w', 'b'] as const).map((c) => (
-                        <button
-                          key={c}
-                          onClick={() => {
-                            setPlayerColor(c);
-                            setFlipped(c === 'b');
-                          }}
-                          className={`px-2.5 py-1 rounded font-medium ${
-                            playerColor === c
-                              ? 'bg-white dark:bg-[#2c313a] shadow-sm text-neutral-900 dark:text-white'
-                              : 'text-neutral-500'
-                          }`}
-                        >
-                          {c === 'w' ? 'Blancas' : 'Negras'}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-5 gap-1">
-                    {BOT_LEVELS.map((lv) => (
-                      <button
-                        key={lv.id}
-                        onClick={() => setBotLevelId(lv.id)}
-                        className={`py-1.5 rounded-md text-center transition-colors border ${
-                          botLevelId === lv.id
-                            ? 'border-emerald-600 bg-emerald-600/10 text-emerald-800 dark:text-emerald-300'
-                            : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
-                        }`}
-                      >
-                        <div className="text-[11px] font-mono font-semibold tabular-nums">
-                          {lv.elo}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Infinite Analysis Panel */}
-              <div className="bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold">Análisis infinito</h2>
-                    <p className="text-[11px] text-neutral-500 tabular-nums font-mono">
-                      {analysisSnap
-                        ? `Prof. ${analysisSnap.depth} · ${analysisSnap.nps.toLocaleString()} n/s`
-                        : 'En pausa'}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {canUseLiveAnalysis ? (
                     <span
-                      className={`font-mono text-base font-semibold tabular-nums px-2.5 py-0.5 rounded-md ${
+                      className={`font-mono text-xs font-semibold tabular-nums px-2 py-0.5 rounded ${
                         currentEvalCp >= 0
                           ? 'bg-neutral-100 dark:bg-neutral-800 text-neutral-900 dark:text-white'
                           : 'bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900'
@@ -921,195 +1142,345 @@ export default function App() {
                     >
                       {evalText}
                     </span>
+                  ) : (
+                    <span className="font-mono text-[11px] text-neutral-400 px-1.5 py-0.5 flex items-center gap-1">
+                      <Lock className="w-3 h-3" /> En juego
+                    </span>
+                  )}
+                  <button
+                    onClick={() => {
+                      if (!canUseLiveAnalysis) {
+                        showToast('Termina o ríndete en la partida para revisarla.');
+                        return;
+                      }
+                      setActiveTab('review');
+                      if (!reviewing && !reviewReport && liveState.history.length > 0) {
+                        runFullGameReview(reviewDepth);
+                      }
+                    }}
+                    disabled={(liveState.history.length === 0 && !reviewReport) || !canUseLiveAnalysis}
+                    className="min-h-[28px] px-2 rounded-md border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <Sparkles className="w-3 h-3 text-emerald-600" />
+                    <span className="hidden sm:inline">
+                      {reviewing ? 'Revisando…' : reviewReport ? 'Ver revisión' : 'Revisar'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Dock Content Body (Internal scroll only if needed) */}
+              <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2">
+                {dockTab === 'analysis' && !canUseLiveAnalysis ? (
+                  <div className="h-full flex flex-col sm:flex-row items-center justify-between gap-3 px-2 py-2">
+                    <div className="flex items-start gap-2.5 max-w-md">
+                      <div className="w-8 h-8 rounded-lg bg-black/5 dark:bg-white/8 flex items-center justify-center shrink-0 mt-0.5">
+                        <Lock className="w-4 h-4 text-neutral-500" />
+                      </div>
+                      <div>
+                        <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                          Análisis disponible al final de la partida
+                        </div>
+                        <p className="text-[11px] text-neutral-500 mt-0.5">
+                          El motor, la barra de evaluación y el libro de aperturas permanecen ocultos hasta que termine la partida.
+                        </p>
+                      </div>
+                    </div>
                     <button
-                      onClick={() => setAnalysisRunning((r) => !r)}
-                      className={`min-h-[36px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
-                        analysisRunning
-                          ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30'
-                          : 'bg-emerald-700 hover:bg-emerald-800 text-white'
-                      }`}
+                      onClick={handleResign}
+                      className="min-h-[34px] px-3 rounded-lg border border-red-500/35 text-red-700 dark:text-red-300 hover:bg-red-500/10 text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     >
-                      {analysisRunning ? (
-                        <>
-                          <Pause className="w-3.5 h-3.5" /> Pausar
-                        </>
-                      ) : (
-                        <>
-                          <Play className="w-3.5 h-3.5" /> Analizar
-                        </>
-                      )}
+                      <Flag className="w-3.5 h-3.5" />
+                      Rendirse y analizar
                     </button>
                   </div>
-                </div>
-
-                {/* Multi-PV Top 3 Lines */}
-                {analysisRunning && analysisSnap && analysisSnap.lines.length > 0 && (
-                  <div className="space-y-1.5 pt-1 border-t border-black/8 dark:border-white/8">
-                    {analysisSnap.lines.map((line, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-start gap-2 text-xs font-mono py-1 px-2 rounded-md bg-black/3 dark:bg-white/4"
-                      >
-                        <span className="font-semibold tabular-nums w-12 shrink-0 text-emerald-700 dark:text-emerald-400">
-                          {formatEval(line.score, line.mate)}
+                ) : dockTab === 'analysis' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 h-full items-start">
+                    <div className="sm:col-span-7 space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-neutral-500 font-mono tabular-nums truncate">
+                          {analysisSnap
+                            ? `Prof. ${analysisSnap.depth} · ${analysisSnap.nps.toLocaleString()} n/s`
+                            : 'Motor en pausa'}
                         </span>
-                        <span className="text-neutral-700 dark:text-neutral-300 leading-snug break-words">
-                          {line.pvSan.join(' ')}
-                        </span>
+                        <button
+                          onClick={() => setAnalysisRunning((r) => !r)}
+                          className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                            analysisRunning
+                              ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30'
+                              : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                          }`}
+                        >
+                          {analysisRunning ? (
+                            <>
+                              <Pause className="w-3 h-3" /> Pausar
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3 h-3" /> Analizar
+                            </>
+                          )}
+                        </button>
                       </div>
-                    ))}
+
+                      {(currentOpening.name || bookCandidates.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] bg-amber-500/8 dark:bg-amber-400/10 border border-amber-600/20 rounded-md px-2 py-1">
+                          <BookOpen className="w-3.5 h-3.5 text-amber-800 dark:text-amber-400 shrink-0" />
+                          {currentOpening.name ? (
+                            <span className="font-medium text-amber-900 dark:text-amber-200 truncate">
+                              {currentOpening.eco ? `${currentOpening.eco} · ` : ''}
+                              {currentOpening.name}
+                            </span>
+                          ) : (
+                            <span className="font-medium text-amber-900 dark:text-amber-200">
+                              Libro de aperturas
+                            </span>
+                          )}
+                          {bookCandidates.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 ml-auto">
+                              {bookCandidates.slice(0, 5).map((cand) => (
+                                <button
+                                  key={cand.san}
+                                  type="button"
+                                  onClick={() => {
+                                    if (playMode === 'bot' && displayedState.turn !== playerColor) return;
+                                    const legal = getLegalMoves(displayedState);
+                                    const targetClean = cand.san.replace(/[+#!?]+$/g, '');
+                                    const match = legal.find(
+                                      (m) => formatMoveSan(displayedState, m).replace(/[+#!?]+$/g, '') === targetClean,
+                                    );
+                                    if (match) handleUserMove(match.from, match.to, match.promotion);
+                                  }}
+                                  title={`${cand.eco} · ${cand.openingName}`}
+                                  className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-[#23272e] border border-amber-700/25 hover:border-amber-600 text-[10px] font-mono font-semibold text-amber-950 dark:text-amber-200 transition-colors"
+                                >
+                                  {cand.san}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {analysisRunning && analysisSnap && analysisSnap.lines.length > 0 ? (
+                        <div className="space-y-1">
+                          {analysisSnap.lines.map((line, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-start gap-2 text-[11px] font-mono py-1 px-2 rounded bg-black/3 dark:bg-white/4"
+                            >
+                              <span className="font-semibold tabular-nums w-11 shrink-0 text-emerald-700 dark:text-emerald-400">
+                                {formatEval(line.score, line.mate)}
+                              </span>
+                              <span className="text-neutral-700 dark:text-neutral-300 truncate">
+                                {line.pvSan.join(' ')}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-neutral-500 pt-1">
+                          Pulsa «Analizar» para ver las 3 mejores variantes en tiempo real y la flecha recomendada sobre el tablero.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="sm:col-span-5 space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between text-[11px] text-neutral-500">
+                        <span>Curva de ventaja</span>
+                        {reviewAccuracy && (
+                          <span className="font-mono tabular-nums text-neutral-700 dark:text-neutral-300">
+                            B <strong>{reviewAccuracy.w}%</strong> · N <strong>{reviewAccuracy.b}%</strong>
+                          </span>
+                        )}
+                      </div>
+                      <EvalSparkline
+                        evals={reviewEvals}
+                        activePly={viewPly}
+                        onSelectPly={(p) => setViewPly(Math.min(liveState.history.length, p))}
+                        compact
+                      />
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-neutral-500">
+                        <span>
+                          {captured.advantage === 0
+                            ? 'Material igualado'
+                            : `Ventaja ${captured.advantage > 0 ? 'B' : 'N'} +${Math.abs(captured.advantage)}`}
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => {
+                              navigator.clipboard?.writeText(stateToFen(displayedState)).catch(() => {});
+                              showToast('FEN copiado.');
+                            }}
+                            className="hover:text-neutral-900 dark:hover:text-white flex items-center gap-0.5"
+                          >
+                            <Copy className="w-3 h-3" /> FEN
+                          </button>
+                          <button
+                            onClick={handleSavePgn}
+                            className="hover:text-neutral-900 dark:hover:text-white flex items-center gap-0.5"
+                          >
+                            <Download className="w-3 h-3" /> PGN
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 )}
 
-                {/* Game Review & Advantage Graph */}
-                <div className="pt-2 border-t border-black/8 dark:border-white/8 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      onClick={() => {
-                        setActiveTab('review');
-                        if (!reviewing && !reviewReport && liveState.history.length > 0) {
-                          runFullGameReview(reviewDepth);
-                        }
-                      }}
-                      disabled={liveState.history.length === 0 && !reviewReport}
-                      className="min-h-[36px] px-3 rounded-lg border border-black/15 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40 text-xs font-medium flex items-center gap-1.5"
-                    >
-                      <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
-                      {reviewing
-                        ? reviewProgress
-                          ? `Revisando (${reviewProgress.done}/${reviewProgress.total})`
-                          : 'Revisando…'
-                        : reviewReport
-                          ? 'Ver revisión'
-                          : 'Revisar partida'}
-                    </button>
-                    {reviewAccuracy && (
-                      <div className="text-[11px] font-mono tabular-nums text-neutral-600 dark:text-neutral-300">
-                        B: <strong>{reviewAccuracy.w}%</strong> · N:{' '}
-                        <strong>{reviewAccuracy.b}%</strong>
+                {dockTab === 'moves' && (
+                  <div className="space-y-2 h-full flex flex-col">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-mono tabular-nums text-neutral-500">
+                        {captured.advantage === 0
+                          ? 'Material igualado'
+                          : `Ventaja ${captured.advantage > 0 ? 'B' : 'N'} +${Math.abs(captured.advantage)}`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => {
+                            navigator.clipboard?.writeText(stateToFen(displayedState)).catch(() => {});
+                            showToast('FEN copiado.');
+                          }}
+                          className="px-2 py-0.5 rounded border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1"
+                        >
+                          <Copy className="w-3 h-3" /> FEN
+                        </button>
+                        <button
+                          onClick={handleSavePgn}
+                          className="px-2 py-0.5 rounded border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1"
+                        >
+                          <Download className="w-3 h-3" /> PGN
+                        </button>
+                        <button
+                          onClick={() => {
+                            archiveCurrentGame(liveState, initialState);
+                            showToast('Partida guardada.');
+                          }}
+                          disabled={liveState.history.length < 2}
+                          className="px-2 py-0.5 rounded border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40 flex items-center gap-1"
+                        >
+                          <History className="w-3 h-3" /> Guardar
+                        </button>
                       </div>
-                    )}
-                  </div>
-                  <EvalSparkline
-                    evals={reviewEvals}
-                    activePly={viewPly}
-                    onSelectPly={(p) => setViewPly(Math.min(liveState.history.length, p))}
-                  />
-                </div>
-              </div>
+                    </div>
 
-              {/* Move History & Material */}
-              <div className="bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-semibold">Jugadas</h2>
-                  <span className="text-xs font-mono tabular-nums text-neutral-500">
-                    {captured.advantage === 0
-                      ? 'Material igualado'
-                      : `Ventaja ${captured.advantage > 0 ? 'B' : 'N'} +${Math.abs(captured.advantage)}`}
-                  </span>
-                </div>
-
-                <div className="max-h-52 overflow-y-auto border border-black/8 dark:border-white/8 rounded-lg p-2">
-                  {liveState.history.length === 0 ? (
-                    <p className="text-xs text-neutral-500 py-4 text-center">
-                      Realiza la primera jugada en el tablero.
-                    </p>
-                  ) : (
-                    <div className="space-y-0.5 text-xs font-mono tabular-nums">
-                      {Array.from({ length: Math.ceil(liveState.history.length / 2) }, (_, i) => {
-                        const wIdx = i * 2;
-                        const bIdx = i * 2 + 1;
-                        const wMove = liveState.history[wIdx];
-                        const bMove = liveState.history[bIdx];
-                        const wCls = reviewClasses[wIdx];
-                        const bCls = reviewClasses[bIdx];
-                        return (
-                          <div key={i} className="grid grid-cols-12 items-center gap-1">
-                            <span className="col-span-2 text-neutral-400 pl-1">{i + 1}.</span>
-                            <button
-                              onClick={() => setViewPly(wIdx + 1)}
-                              className={`col-span-5 text-left px-2 py-1 rounded flex items-center justify-between ${
-                                viewPly === wIdx + 1
-                                  ? 'bg-emerald-600/18 text-emerald-900 dark:text-emerald-200 font-semibold'
-                                  : 'hover:bg-black/5 dark:hover:bg-white/5'
-                              }`}
-                            >
-                              <span>{wMove?.san}</span>
-                              {wCls && wCls !== 'buena' && (
-                                <span className={`text-[10px] ${CLASSIFICATION_META[wCls].colorClass}`}>
-                                  {CLASSIFICATION_META[wCls].symbol}
-                                </span>
-                              )}
-                            </button>
-                            {bMove ? (
+                    {liveState.history.length === 0 ? (
+                      <p className="text-xs text-neutral-500 py-4 text-center">
+                        Realiza la primera jugada en el tablero.
+                      </p>
+                    ) : (
+                      <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-1 text-[11px] font-mono tabular-nums content-start">
+                        {Array.from({ length: Math.ceil(liveState.history.length / 2) }, (_, i) => {
+                          const wIdx = i * 2;
+                          const bIdx = i * 2 + 1;
+                          const wMove = liveState.history[wIdx];
+                          const bMove = liveState.history[bIdx];
+                          const wCls = reviewClasses[wIdx];
+                          const bCls = reviewClasses[bIdx];
+                          return (
+                            <div key={i} className="flex items-center gap-0.5 bg-black/[0.02] dark:bg-white/[0.03] rounded px-1 py-0.5">
+                              <span className="text-neutral-400 text-[10px] mr-0.5">{i + 1}.</span>
                               <button
-                                onClick={() => setViewPly(bIdx + 1)}
-                                className={`col-span-5 text-left px-2 py-1 rounded flex items-center justify-between ${
-                                  viewPly === bIdx + 1
-                                    ? 'bg-emerald-600/18 text-emerald-900 dark:text-emerald-200 font-semibold'
+                                onClick={() => setViewPly(wIdx + 1)}
+                                className={`flex-1 text-left px-1 rounded truncate ${
+                                  viewPly === wIdx + 1
+                                    ? 'bg-emerald-600/20 text-emerald-900 dark:text-emerald-200 font-semibold'
                                     : 'hover:bg-black/5 dark:hover:bg-white/5'
                                 }`}
                               >
-                                <span>{bMove.san}</span>
-                                {bCls && bCls !== 'buena' && (
-                                  <span className={`text-[10px] ${CLASSIFICATION_META[bCls].colorClass}`}>
-                                    {CLASSIFICATION_META[bCls].symbol}
+                                {wMove?.san}
+                                {wCls && wCls !== 'buena' && (
+                                  <span className={`ml-0.5 text-[9px] ${CLASSIFICATION_META[wCls].colorClass}`}>
+                                    {CLASSIFICATION_META[wCls].symbol}
                                   </span>
                                 )}
                               </button>
-                            ) : (
-                              <span className="col-span-5" />
-                            )}
-                          </div>
-                        );
-                      })}
+                              {bMove && (
+                                <button
+                                  onClick={() => setViewPly(bIdx + 1)}
+                                  className={`flex-1 text-left px-1 rounded truncate ${
+                                    viewPly === bIdx + 1
+                                      ? 'bg-emerald-600/20 text-emerald-900 dark:text-emerald-200 font-semibold'
+                                      : 'hover:bg-black/5 dark:hover:bg-white/5'
+                                  }`}
+                                >
+                                  {bMove.san}
+                                  {bCls && bCls !== 'buena' && (
+                                    <span className={`ml-0.5 text-[9px] ${CLASSIFICATION_META[bCls].colorClass}`}>
+                                      {CLASSIFICATION_META[bCls].symbol}
+                                    </span>
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {dockTab === 'bot' && playMode === 'bot' && (
+                  <div className="space-y-2.5 max-w-2xl">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium">
+                        Nivel del bot ·{' '}
+                        <span className="font-mono text-emerald-700 dark:text-emerald-400">
+                          {(BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[1]).name}{' '}
+                          ({(BOT_LEVELS.find((b) => b.id === botLevelId) ?? BOT_LEVELS[1]).elo} Elo)
+                        </span>
+                      </span>
+                      <div className="flex p-0.5 rounded-md bg-black/5 dark:bg-white/5 text-xs">
+                        {(['w', 'b'] as const).map((c) => (
+                          <button
+                            key={c}
+                            onClick={() => {
+                              setPlayerColor(c);
+                              setFlipped(c === 'b');
+                            }}
+                            className={`px-2.5 py-1 rounded font-medium ${
+                              playerColor === c
+                                ? 'bg-white dark:bg-[#2c313a] shadow-sm text-neutral-900 dark:text-white'
+                                : 'text-neutral-500'
+                            }`}
+                          >
+                            {c === 'w' ? 'Blancas' : 'Negras'}
+                          </button>
+                        ))}
+                      </div>
                     </div>
-                  )}
-                </div>
+                    <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                      {BOT_LEVELS.map((lv) => (
+                        <button
+                          key={lv.id}
+                          onClick={() => {
+                            setBotLevelId(lv.id);
+                            showToast(`Bot ajustado a ${lv.name} (${lv.elo} Elo).`);
+                          }}
+                          className={`py-1.5 rounded-lg text-center transition-colors border ${
+                            botLevelId === lv.id
+                              ? 'border-emerald-600 bg-emerald-600/12 text-emerald-800 dark:text-emerald-300'
+                              : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
+                          }`}
+                        >
+                          <div className="text-xs font-mono font-semibold tabular-nums">{lv.elo}</div>
+                          <div className="text-[10px] text-neutral-500 truncate px-1">{lv.name}</div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    onClick={() => {
-                      navigator.clipboard?.writeText(stateToFen(displayedState)).catch(() => {});
-                      showToast('FEN copiado al portapapeles.');
-                    }}
-                    className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-black/12 dark:border-white/12 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
-                  >
-                    <Copy className="w-3.5 h-3.5" /> FEN
-                  </button>
-                  <button
-                    onClick={handleSavePgn}
-                    className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-black/12 dark:border-white/12 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
-                  >
-                    <Download className="w-3.5 h-3.5" /> PGN
-                  </button>
-                  <button
-                    onClick={() => {
-                      archiveCurrentGame(liveState, initialState);
-                      showToast('Partida guardada en el historial.');
-                    }}
-                    disabled={liveState.history.length < 2}
-                    className="flex-1 min-h-[36px] px-2.5 rounded-lg border border-black/12 dark:border-white/12 text-xs font-medium flex items-center justify-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-40"
-                  >
-                    <History className="w-3.5 h-3.5" /> Guardar
-                  </button>
-                </div>
-              </div>
-
-              {/* Saved Games Archive */}
-              {savedGames.length > 0 && (
-                <div className="bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-4 space-y-2">
-                  <h2 className="text-sm font-semibold">Partidas guardadas</h2>
-                  <div className="divide-y divide-black/8 dark:divide-white/8 max-h-40 overflow-y-auto">
-                    {savedGames.slice(0, 8).map((g) => (
-                      <div key={g.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                {dockTab === 'saved' && savedGames.length > 0 && (
+                  <div className="divide-y divide-black/8 dark:divide-white/8">
+                    {savedGames.slice(0, 10).map((g) => (
+                      <div key={g.id} className="py-1.5 flex items-center justify-between gap-2 text-xs">
                         <div className="min-w-0">
-                          <div className="font-medium truncate">
-                            {g.title} · <span className="font-mono">{g.result}</span>
-                          </div>
-                          <div className="text-[11px] text-neutral-500">
-                            {g.date} · {g.movesCount} jug.
-                          </div>
+                          <span className="font-medium">{g.title}</span>
+                          <span className="text-neutral-500 font-mono ml-1.5">
+                            {g.result} · {g.date} · {g.movesCount} jug.
+                          </span>
                         </div>
                         <button
                           onClick={() => {
@@ -1128,9 +1499,9 @@ export default function App() {
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
-            </aside>
+                )}
+              </div>
+            </section>
           </div>
         )}
 
@@ -1147,8 +1518,16 @@ export default function App() {
             reviewProgress={reviewProgress}
             reviewDepth={reviewDepth}
             onChangeDepth={setReviewDepth}
-            onStartReview={(d) => runFullGameReview(d)}
+            onStartReview={(d) => {
+              if (!canUseLiveAnalysis) {
+                showToast('Termina o ríndete en la partida para revisarla.');
+                return;
+              }
+              runFullGameReview(d);
+            }}
             onCancelReview={cancelGameReview}
+            reviewLocked={!canUseLiveAnalysis}
+            onResignToReview={handleResign}
             savedGames={savedGames}
             onLoadGame={(initSt, finalSt, autoReview) => {
               reviewCancelRef.current = true;
@@ -1247,6 +1626,8 @@ export default function App() {
               if (typeof cfg.maxBoardDimension === 'number') setMaxBoardDimension(cfg.maxBoardDimension);
               if (typeof cfg.announcement === 'string' && cfg.announcement) setAnnouncement(cfg.announcement);
             }}
+            adminToken={adminToken}
+            secretPerks={adminPerks}
           />
         )}
 
@@ -1256,6 +1637,10 @@ export default function App() {
             settings={settings}
             wsPackets={wsPackets}
             currentFen={stateToFen(displayedState)}
+            token={adminToken}
+            onTokenChange={setAdminToken}
+            secretPerks={adminPerks}
+            onSecretPerksChange={setAdminPerks}
             onInjectFen={(fen) => {
               try {
                 const parsed = parseFen(fen);
@@ -1275,10 +1660,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Bottom Navigation Bar (Thumb-friendly >=44px targets) */}
+      {/* Mobile Bottom Navigation Bar (normal flex child on locked viewport screens so zero overlap) */}
       <nav
         aria-label="Navegación móvil"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-t border-black/10 dark:border-white/10 grid grid-cols-6 pb-safe"
+        className={`md:hidden ${
+          isLockedViewport ? 'shrink-0' : 'fixed bottom-0 left-0 right-0'
+        } z-40 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-t border-black/10 dark:border-white/10 grid grid-cols-6 pb-safe`}
       >
         {navItems.map(({ id, mobileLabel, Icon }) => {
           const active = activeTab === id;
@@ -1286,7 +1673,7 @@ export default function App() {
             <button
               key={id}
               onClick={() => switchTab(id)}
-              className={`min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors px-0.5 ${
+              className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors px-0.5 ${
                 active ? 'text-emerald-700 dark:text-emerald-400' : 'text-neutral-500 dark:text-neutral-400'
               }`}
             >

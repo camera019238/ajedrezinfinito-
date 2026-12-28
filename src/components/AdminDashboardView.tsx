@@ -1,5 +1,6 @@
 import {
   Activity,
+  EyeOff,
   KeyRound,
   Lock,
   LogOut,
@@ -11,13 +12,18 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useState } from 'react';
 import { soundEngine } from '../chess/sounds.ts';
-import type { VisualSettings } from '../chess/types.ts';
+import type { AdminSecretPerks, SecretHintDepth, SecretHintStyle, VisualSettings } from '../chess/types.ts';
+import { DEFAULT_ADMIN_PERKS } from '../chess/types.ts';
 import type { WsPacketLog } from './MultiplayerView.tsx';
 
 interface AdminDashboardViewProps {
   settings: VisualSettings;
   wsPackets: WsPacketLog[];
   currentFen: string;
+  token: string | null;
+  onTokenChange: (token: string | null) => void;
+  secretPerks: AdminSecretPerks;
+  onSecretPerksChange: (perks: AdminSecretPerks) => void;
   onInjectFen: (fen: string) => void;
   onSettingsChange: (next: Partial<VisualSettings>) => void;
   onClearPackets: () => void;
@@ -58,6 +64,7 @@ interface AdminOverview {
     defaultAnimationMs: number;
     announcement: string;
   };
+  secretPerks?: AdminSecretPerks;
   rooms: {
     id: string;
     name: string;
@@ -82,19 +89,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   settings,
   wsPackets,
   currentFen,
+  token,
+  onTokenChange,
+  secretPerks,
+  onSecretPerksChange,
   onInjectFen,
   onSettingsChange,
   onClearPackets,
 }) => {
   // Bearer token held strictly in React state memory (never localStorage/sessionStorage)
-  const [token, setToken] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [passwordInput, setPasswordInput] = useState('');
   const [confirmInput, setConfirmInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const [tab, setTab] = useState<'overview' | 'rooms' | 'devtools' | 'audit'>('overview');
+  const [tab, setTab] = useState<'overview' | 'rooms' | 'devtools' | 'audit' | 'private'>('overview');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [broadcastText, setBroadcastText] = useState('');
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -130,17 +140,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         headers: { Authorization: `Bearer ${tok}` },
       });
       if (res.status === 401) {
-        setToken(null);
+        onTokenChange(null);
+        onSecretPerksChange(DEFAULT_ADMIN_PERKS);
         setOverview(null);
         return;
       }
       if (res.ok) {
-        setOverview((await res.json()) as AdminOverview);
+        const data = (await res.json()) as AdminOverview;
+        setOverview(data);
+        if (data.secretPerks) onSecretPerksChange(data.secretPerks);
       }
     } catch {
       // Ignore transient network errors during background polling
     }
-  }, []);
+  }, [onTokenChange, onSecretPerksChange]);
 
   useEffect(() => {
     if (!token) return;
@@ -171,7 +184,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       if (!res.ok) {
         setAuthError(data.error || 'No se pudo configurar la contraseña.');
       } else {
-        setToken(data.token);
+        onTokenChange(data.token);
         setPasswordInput('');
         setConfirmInput('');
         fetchAuthStatus();
@@ -195,7 +208,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       if (!res.ok) {
         setAuthError(data.error || 'Contraseña incorrecta.');
       } else {
-        setToken(data.token);
+        onTokenChange(data.token);
         setPasswordInput('');
       }
     } finally {
@@ -210,8 +223,30 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
     }
-    setToken(null);
+    onTokenChange(null);
+    onSecretPerksChange(DEFAULT_ADMIN_PERKS);
     setOverview(null);
+    setTab('overview');
+  };
+
+  const updateSecretPerks = async (patch: Partial<AdminSecretPerks>) => {
+    if (!token) return;
+    const optimistic: AdminSecretPerks = { ...secretPerks, ...patch };
+    onSecretPerksChange(optimistic);
+    const res = await fetch('/api/admin/secret-perks', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { secretPerks: AdminSecretPerks };
+      if (data.secretPerks) onSecretPerksChange(data.secretPerks);
+      setStatusNote('Preferencias privadas guardadas y cifradas.');
+      setTimeout(() => setStatusNote(null), 2000);
+    }
   };
 
   const updateConfig = async (patch: Partial<AdminOverview['config']>) => {
@@ -426,6 +461,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             <Icon className="w-3.5 h-3.5" /> {label}
           </button>
         ))}
+        <button
+          onClick={() => setTab('private')}
+          className={`ml-auto min-h-[38px] flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap transition-colors ${
+            tab === 'private'
+              ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-white shadow-sm'
+              : 'text-neutral-400 dark:text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
+          }`}
+          title="Comodines privados"
+        >
+          <EyeOff className="w-3.5 h-3.5" />
+          <span className="hidden sm:inline">Privado</span>
+        </button>
       </div>
 
       {/* Overview */}
@@ -758,6 +805,218 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+      {/* Secret Private Perks Tab (Only rendered after password auth) */}
+      {tab === 'private' && (
+        <div className="space-y-4">
+          <div className="bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold">Comodines privados y guía discreto</h3>
+              <p className="text-xs text-neutral-500 mt-0.5">
+                Solo activos mientras tu sesión de administrador esté abierta y guardados cifrados con AES-256-GCM.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">Bot guía secreto</div>
+                  <div className="text-[11px] text-neutral-500">
+                    Marca discretamente la mejor casilla de origen y destino en tu turno.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.secretGuideEnabled}
+                  onChange={(e) => updateSecretPerks({ secretGuideEnabled: e.target.checked })}
+                  className="accent-emerald-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">Desbloquear análisis en vivo</div>
+                  <div className="text-[11px] text-neutral-500">
+                    Permite ver motor, libro y barra de ventaja antes del final de la partida.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.unlockLiveAnalysis}
+                  onChange={(e) => updateSecretPerks({ unlockLiveAnalysis: e.target.checked })}
+                  className="accent-emerald-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">Comodín de deshacer</div>
+                  <div className="text-[11px] text-neutral-500">
+                    Habilita retroceder jugadas incluso en mitad de una partida contra el bot.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.extraUndoEnabled}
+                  onChange={(e) => updateSecretPerks({ extraUndoEnabled: e.target.checked })}
+                  className="accent-emerald-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 cursor-pointer">
+                <div>
+                  <div className="font-medium">Mini evaluación oculta</div>
+                  <div className="text-[11px] text-neutral-500">
+                    Muestra un número tenue casi invisible en el borde inferior del tablero.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.subtleEvalCorner}
+                  onChange={(e) => updateSecretPerks({ subtleEvalCorner: e.target.checked })}
+                  className="accent-emerald-600 w-4 h-4 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 cursor-pointer md:col-span-2">
+                <div>
+                  <div className="font-medium">Movimientos libres / ilegales</div>
+                  <div className="text-[11px] text-neutral-500">
+                    Permite saltar las reglas en local y contra el bot: mover cualquier pieza a cualquier casilla, ignorar jaques o mover piezas rivales (arrastrar para capturar incluso propias).
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={secretPerks.allowIllegalMoves}
+                  onChange={(e) => updateSecretPerks({ allowIllegalMoves: e.target.checked })}
+                  className="accent-emerald-600 w-4 h-4 shrink-0"
+                />
+              </label>
+            </div>
+
+            <div className="pt-3 border-t border-black/8 dark:border-white/8 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+              <div className="space-y-1.5">
+                <div className="font-medium">Estilo de señal discreta</div>
+                <div className="flex gap-1.5">
+                  {(
+                    [
+                      { id: 'dot', label: 'Punto' },
+                      { id: 'corner', label: 'Esquina' },
+                      { id: 'tint', label: 'Tinte' },
+                    ] as { id: SecretHintStyle; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateSecretPerks({ hintStyle: opt.id })}
+                      className={`flex-1 py-1.5 rounded-md border text-[11px] font-medium transition-colors ${
+                        secretPerks.hintStyle === opt.id
+                          ? 'border-emerald-600 bg-emerald-600/12 text-emerald-800 dark:text-emerald-300'
+                          : 'border-black/10 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-medium">Discreción / visibilidad</div>
+                <div className="flex gap-1.5">
+                  {([1, 2, 3] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      onClick={() => updateSecretPerks({ hintIntensity: lvl })}
+                      className={`flex-1 py-1.5 rounded-md border text-[11px] font-medium transition-colors ${
+                        secretPerks.hintIntensity === lvl
+                          ? 'border-emerald-600 bg-emerald-600/12 text-emerald-800 dark:text-emerald-300'
+                          : 'border-black/10 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                      }`}
+                    >
+                      {lvl === 1 ? 'Mínima' : lvl === 2 ? 'Suave' : 'Media'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-medium">Fuerza del bot guía</div>
+                <div className="flex gap-1.5">
+                  {(
+                    [
+                      { id: 'fast', label: 'Rápido' },
+                      { id: 'std', label: 'Estándar' },
+                      { id: 'strong', label: 'Fuerte' },
+                    ] as { id: SecretHintDepth; label: string }[]
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateSecretPerks({ hintDepth: opt.id })}
+                      className={`flex-1 py-1.5 rounded-md border text-[11px] font-medium transition-colors ${
+                        secretPerks.hintDepth === opt.id
+                          ? 'border-emerald-600 bg-emerald-600/12 text-emerald-800 dark:text-emerald-300'
+                          : 'border-black/10 dark:border-white/10 text-neutral-600 dark:text-neutral-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Subtle Visual Preview */}
+            <div className="pt-3 border-t border-black/8 dark:border-white/8 flex items-center gap-4">
+              <div className="text-xs text-neutral-500">Vista previa (destino):</div>
+              <div className="flex rounded overflow-hidden border border-black/15 dark:border-white/15">
+                {[true, false].map((isLight) => {
+                  const op = secretPerks.hintIntensity === 1 ? 0.22 : secretPerks.hintIntensity === 2 ? 0.4 : 0.62;
+                  const tone = isLight ? '#1f2937' : '#f8fafc';
+                  return (
+                    <div
+                      key={String(isLight)}
+                      className="relative w-10 h-10"
+                      style={{ backgroundColor: isLight ? '#EEEED2' : '#769656' }}
+                    >
+                      {secretPerks.hintStyle === 'tint' && (
+                        <div
+                          className="absolute inset-0"
+                          style={{ backgroundColor: '#10b981', opacity: op * 0.42 }}
+                        />
+                      )}
+                      {secretPerks.hintStyle === 'corner' && (
+                        <div
+                          className="absolute top-0 right-0"
+                          style={{
+                            width: 0,
+                            height: 0,
+                            borderTop: `${secretPerks.hintIntensity === 1 ? 6 : secretPerks.hintIntensity === 2 ? 8 : 10}px solid ${tone}`,
+                            borderLeft: `${secretPerks.hintIntensity === 1 ? 6 : secretPerks.hintIntensity === 2 ? 8 : 10}px solid transparent`,
+                            opacity: op,
+                          }}
+                        />
+                      )}
+                      {secretPerks.hintStyle === 'dot' && (
+                        <div
+                          className="absolute bottom-1 left-1 rounded-full"
+                          style={{
+                            width: secretPerks.hintIntensity === 1 ? 4 : secretPerks.hintIntensity === 2 ? 5 : 6,
+                            height: secretPerks.hintIntensity === 1 ? 4 : secretPerks.hintIntensity === 2 ? 5 : 6,
+                            backgroundColor: tone,
+                            opacity: op,
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </div>
       )}
