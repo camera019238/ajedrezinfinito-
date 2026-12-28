@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   createStandardState,
   makeMove,
+  makeMoveForced,
   parseFen,
   stateToFen,
 } from './src/chess/engine.ts';
@@ -760,6 +761,7 @@ function makeMoveAction(
   from: unknown,
   to: unknown,
   promotion: unknown,
+  allowFree = false,
 ): { error?: string; status?: number; move?: unknown; san?: string; room?: ReturnType<typeof serializeRoom> } {
   const room = rooms.get(roomIdRaw);
   if (!room) return { error: 'Sala no encontrada.', status: 404 };
@@ -789,12 +791,19 @@ function makeMoveAction(
   }
 
   const promoPiece = typeof promotion === 'string' ? (promotion as PieceType) : undefined;
-  const result = makeMove(
-    room.state,
-    { r: fromCoord.r, c: fromCoord.c },
-    { r: toCoord.r, c: toCoord.c },
-    promoPiece,
-  );
+  const result = allowFree
+    ? makeMoveForced(
+        room.state,
+        { r: fromCoord.r, c: fromCoord.c },
+        { r: toCoord.r, c: toCoord.c },
+        promoPiece,
+      )
+    : makeMove(
+        room.state,
+        { r: fromCoord.r, c: fromCoord.c },
+        { r: toCoord.r, c: toCoord.c },
+        promoPiece,
+      );
   if (!result) {
     return { error: 'Movimiento ilegal.', status: 400 };
   }
@@ -1083,7 +1092,14 @@ app.post('/api/rooms/:id/move', (req, res) => {
   const roomId = sanitizeText(req.params.id, 16).toUpperCase();
   const playerToken = readHttpPlayerToken(req);
   httpActiveClients.set(playerToken, Date.now());
-  const out = makeMoveAction(roomId, playerToken, req.body?.from, req.body?.to, req.body?.promotion);
+  const out = makeMoveAction(
+    roomId,
+    playerToken,
+    req.body?.from,
+    req.body?.to,
+    req.body?.promotion,
+    Boolean(req.body?.allowFree),
+  );
   if (out.error) {
     res.status(out.status || 400).json({ error: out.error });
     return;
@@ -1934,7 +1950,14 @@ wss.on('connection', (ws) => {
 
       if (type === 'room:move') {
         if (!client.roomId) return;
-        const out = makeMoveAction(client.roomId, client.playerToken, msg.from, msg.to, msg.promotion);
+        const out = makeMoveAction(
+          client.roomId,
+          client.playerToken,
+          msg.from,
+          msg.to,
+          msg.promotion,
+          Boolean(msg.allowFree),
+        );
         if (out.error) {
           safeSend(ws, JSON.stringify({ type: 'error', message: out.error }));
         }
