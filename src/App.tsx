@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  Check,
   ChevronDown,
   ChevronFirst,
   ChevronLast,
@@ -7,11 +8,13 @@ import {
   ChevronRight,
   ChevronUp,
   ClipboardCheck,
+  Clock,
   Copy,
   Download,
   Flag,
   FlipVertical2,
   History,
+  Lightbulb,
   Lock,
   Maximize2,
   Microscope,
@@ -77,6 +80,7 @@ import { AdminDashboardView } from './components/AdminDashboardView.tsx';
 import { BoardEditorView } from './components/BoardEditorView.tsx';
 import { BoardFitFrame } from './components/BoardFitFrame.tsx';
 import { ChessBoard } from './components/ChessBoard.tsx';
+import { ChessPiece } from './components/ChessPiece.tsx';
 import { EvalSparkline } from './components/EvalSparkline.tsx';
 import { GameReviewView } from './components/GameReviewView.tsx';
 import type { WsPacketLog } from './components/MultiplayerView.tsx';
@@ -87,11 +91,28 @@ import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 import { LocalAuthProvider, useLocalAuth } from './auth/LocalAuthContext.tsx';
 import { FirebaseAccountButton } from './components/FirebaseAccountButton.tsx';
 import { FirebaseProvider, useFirebase } from './firebase/FirebaseContext.tsx';
+import { TACTICAL_PUZZLES, algebraicToCoord } from './chess/puzzles.ts';
 import { apiUrl, isJsonResponse } from './utils/serverUrl.ts';
 
 type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
-type DockTab = 'analysis' | 'moves' | 'bot' | 'saved';
+type DockTab = 'analysis' | 'moves' | 'bot' | 'puzzles' | 'saved';
+
+const STORAGE_PUZZLES_KEY = 'ajedrez_infinito_puzzles_v1';
+const LOCAL_CLOCK_PRESETS = [
+  { id: 'off', label: 'Sin reloj', seconds: 0, inc: 0 },
+  { id: '1+0', label: '1+0', seconds: 60, inc: 0 },
+  { id: '3+2', label: '3+2', seconds: 180, inc: 2 },
+  { id: '5+0', label: '5+0', seconds: 300, inc: 0 },
+  { id: '10+5', label: '10+5', seconds: 600, inc: 5 },
+] as const;
+
+function formatClockTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
 
 interface SavedGame {
   id: string;
@@ -213,6 +234,27 @@ function AppContent() {
   const [mobileFocusMode, setMobileFocusMode] = useState(false);
   const titleTapCountRef = useRef<{ count: number; last: number }>({ count: 0, last: 0 });
   const konamiIdxRef = useRef(0);
+
+  // Local Clock state (optional, for bot & 2 jug.)
+  const [clockPresetId, setClockPresetId] = useState<string>('off');
+  const [clockWhiteSec, setClockWhiteSec] = useState(0);
+  const [clockBlackSec, setClockBlackSec] = useState(0);
+
+  // Auto-replay state
+  const [autoReplaying, setAutoReplaying] = useState(false);
+
+  // Tactical Puzzles state
+  const [activePuzzleId, setActivePuzzleId] = useState<string | null>(null);
+  const [puzzleHintVisible, setPuzzleHintVisible] = useState(false);
+  const [solvedPuzzles, setSolvedPuzzles] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_PUZZLES_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
 
   // History archive (local fallback + Firebase cloud + independent server account)
   const [localSavedGames, setLocalSavedGames] = useState<SavedGame[]>(loadSavedGames);
@@ -415,10 +457,52 @@ function AppContent() {
 
   // Automatically hide the locked analysis tab while a match is underway
   useEffect(() => {
-    if (inActiveMatch && !canUseLiveAnalysis && (dockTab === 'analysis' || dockTab === 'saved')) {
+    if (inActiveMatch && !canUseLiveAnalysis && (dockTab === 'analysis' || dockTab === 'saved' || dockTab === 'puzzles')) {
       setDockTab('moves');
     }
   }, [inActiveMatch, canUseLiveAnalysis, dockTab]);
+
+  // Local Clock ticking & timeout detection
+  useEffect(() => {
+    const preset = LOCAL_CLOCK_PRESETS.find((p) => p.id === clockPresetId);
+    if (!preset || preset.seconds <= 0 || !inActiveMatch || activePuzzleId || playMode === 'analysis') return;
+    if (viewPly < liveState.history.length) return;
+    const id = setInterval(() => {
+      if (liveState.turn === 'w') {
+        setClockWhiteSec((prev) => {
+          if (prev <= 1) {
+            setLiveState((st) => ({ ...st, status: 'timeout', winner: 'b' }));
+            showToast('Tiempo agotado para Blancas.');
+            return 0;
+          }
+          return prev - 1;
+        });
+      } else {
+        setClockBlackSec((prev) => {
+          if (prev <= 1) {
+            setLiveState((st) => ({ ...st, status: 'timeout', winner: 'w' }));
+            showToast('Tiempo agotado para Negras.');
+            return 0;
+          }
+          return prev - 1;
+        });
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [clockPresetId, inActiveMatch, activePuzzleId, playMode, viewPly, liveState.history.length, liveState.turn, showToast]);
+
+  // Auto-replay stepping timer
+  useEffect(() => {
+    if (!autoReplaying) return;
+    if (viewPly >= liveState.history.length) {
+      setAutoReplaying(false);
+      return;
+    }
+    const id = setTimeout(() => {
+      setViewPly((p) => Math.min(liveState.history.length, p + 1));
+    }, 850);
+    return () => clearTimeout(id);
+  }, [autoReplaying, viewPly, liveState.history.length]);
 
   const updateSettings = useCallback((patch: Partial<VisualSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -646,6 +730,41 @@ function AppContent() {
         setTimeout(() => setRivalPanicText(null), 6000);
       }
 
+      // Tactical puzzle validation
+      if (activePuzzleId) {
+        const puzzle = TACTICAL_PUZZLES.find((p) => p.id === activePuzzleId);
+        if (puzzle) {
+          const expFrom = algebraicToCoord(puzzle.solutionFrom, baseState.rows);
+          const expTo = algebraicToCoord(puzzle.solutionTo, baseState.rows);
+          if (from.r === expFrom.r && from.c === expFrom.c && to.r === expTo.r && to.c === expTo.c) {
+            setSolvedPuzzles((prev) => {
+              if (prev.includes(puzzle.id)) return prev;
+              const next = [...prev, puzzle.id];
+              try {
+                localStorage.setItem(STORAGE_PUZZLES_KEY, JSON.stringify(next));
+              } catch {
+                // ignore
+              }
+              return next;
+            });
+            setConfettiKey(Date.now());
+            setTimeout(() => setConfettiKey(null), 1100);
+            soundEngine.playMeme('victory', 0.65);
+            showToast(`¡Puzzle resuelto! ${puzzle.explanation}`);
+          } else {
+            showToast('No es la mejor jugada. Prueba otra o pulsa Pista.');
+            return;
+          }
+        }
+      }
+
+      // Add clock increment for local timed games
+      const clockPreset = LOCAL_CLOCK_PRESETS.find((p) => p.id === clockPresetId);
+      if (clockPreset && clockPreset.inc > 0 && !activePuzzleId) {
+        if (baseState.turn === 'w') setClockWhiteSec((s) => s + clockPreset.inc);
+        else setClockBlackSec((s) => s + clockPreset.inc);
+      }
+
       setLiveState(nextGameState);
       setViewPly(nextGameState.history.length);
       setCustomArrows([]);
@@ -663,9 +782,10 @@ function AppContent() {
       }
 
       if (
-        nextGameState.status === 'checkmate' ||
-        nextGameState.status === 'stalemate' ||
-        nextGameState.status.startsWith('draw')
+        !activePuzzleId &&
+        (nextGameState.status === 'checkmate' ||
+          nextGameState.status === 'stalemate' ||
+          nextGameState.status.startsWith('draw'))
       ) {
         archiveCurrentGame(nextGameState, initialState, true);
       }
@@ -686,6 +806,8 @@ function AppContent() {
       adminPerks.pawnTurbo,
       adminPerks.infiniteTurn,
       adminPerks.confettiBlast,
+      activePuzzleId,
+      clockPresetId,
       PANIC_QUOTES,
       showToast,
     ],
@@ -1069,12 +1191,65 @@ function AppContent() {
       reviewCancelRef.current = true;
       setReviewing(false);
       setReviewProgress(null);
+      setActivePuzzleId(null);
+      setPuzzleHintVisible(false);
+      setAutoReplaying(false);
+      const cp = LOCAL_CLOCK_PRESETS.find((p) => p.id === clockPresetId);
+      setClockWhiteSec(cp?.seconds ?? 0);
+      setClockBlackSec(cp?.seconds ?? 0);
       if (modeOverride) setPlayMode(modeOverride);
       if (modeOverride === 'analysis') setAnalysisRunning(true);
       if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
     },
-    [settings.soundEnabled, settings.soundPack, settings.soundVolume],
+    [settings.soundEnabled, settings.soundPack, settings.soundVolume, clockPresetId],
   );
+
+  const loadTacticalPuzzle = useCallback(
+    (puzzleId: string) => {
+      const p = TACTICAL_PUZZLES.find((item) => item.id === puzzleId);
+      if (!p) return;
+      const st = parseFen(p.fen, 8, 8);
+      setInitialState(cloneGameState(st));
+      setLiveState(st);
+      setViewPly(0);
+      setPlayMode('analysis');
+      setPlayerColor(st.turn);
+      setFlipped(st.turn === 'b');
+      setActivePuzzleId(p.id);
+      setPuzzleHintVisible(false);
+      setCustomArrows([]);
+      setAnalysisSnap(null);
+      setAnalysisRunning(false);
+      setAutoReplaying(false);
+      setDockTab('puzzles');
+      showToast(`Puzzle: ${p.title}`);
+    },
+    [showToast],
+  );
+
+  const handleQuickHint = useCallback(() => {
+    if (activePuzzleId) {
+      const p = TACTICAL_PUZZLES.find((item) => item.id === activePuzzleId);
+      if (p) {
+        const from = algebraicToCoord(p.solutionFrom, displayedState.rows);
+        const to = algebraicToCoord(p.solutionTo, displayedState.rows);
+        setPuzzleHintVisible(true);
+        setCustomArrows([{ from, to, color: '#10b981', dashed: true }]);
+        showToast(p.hint);
+      }
+      return;
+    }
+    if (!canUseLiveAnalysis) return;
+    const eng = secretEngineRef.current;
+    eng.startSession();
+    const snap = eng.analyzeDepth(displayedState, 2, 1, 8000, 90);
+    if (snap.bestMove) {
+      setCustomArrows([
+        { from: snap.bestMove.from, to: snap.bestMove.to, color: '#10b981', dashed: true },
+      ]);
+      showToast('Pista mostrada en el tablero.');
+    }
+  }, [activePuzzleId, canUseLiveAnalysis, displayedState, showToast]);
 
   const handleUndoMove = () => {
     if (!canUndoNow) {
@@ -1465,6 +1640,21 @@ function AppContent() {
                     {captured.advantage > 0 ? `+${captured.advantage}` : captured.advantage}
                   </span>
                 )}
+                {clockPresetId !== 'off' && !activePuzzleId && playMode !== 'analysis' && (
+                  <span
+                    className="font-mono text-[10px] sm:text-[11px] font-semibold tabular-nums shrink-0 flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/5 dark:bg-white/10"
+                    title="Reloj de partida"
+                  >
+                    <Clock className="w-3 h-3 text-emerald-600" />
+                    <span className={liveState.turn === 'w' ? 'text-emerald-700 dark:text-emerald-400 underline' : ''}>
+                      {formatClockTime(clockWhiteSec)}
+                    </span>
+                    <span className="text-neutral-400">/</span>
+                    <span className={liveState.turn === 'b' ? 'text-emerald-700 dark:text-emerald-400 underline' : ''}>
+                      {formatClockTime(clockBlackSec)}
+                    </span>
+                  </span>
+                )}
                 <span aria-hidden="true" className="hidden sm:inline">·</span>
                 <span className="truncate hidden sm:inline">{statusText}</span>
               </div>
@@ -1590,9 +1780,40 @@ function AppContent() {
                 >
                   <ChevronLast className="w-4 h-4" />
                 </button>
+                {liveState.history.length > 0 && !inActiveMatch && (
+                  <button
+                    onClick={() => {
+                      if (!autoReplaying && viewPly >= liveState.history.length) {
+                        setViewPly(0);
+                      }
+                      setAutoReplaying((r) => !r);
+                    }}
+                    className={`min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] rounded-lg border flex items-center justify-center transition-colors ${
+                      autoReplaying
+                        ? 'border-emerald-600 bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                        : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
+                    }`}
+                    title={autoReplaying ? 'Pausar reproducción' : 'Reproducir partida'}
+                    aria-label={autoReplaying ? 'Pausar reproducción' : 'Reproducir partida'}
+                  >
+                    {autoReplaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center gap-1">
+                {(canUseLiveAnalysis || activePuzzleId) &&
+                  (displayedState.status === 'playing' || displayedState.status === 'check') && (
+                    <button
+                      onClick={handleQuickHint}
+                      className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center gap-1 text-xs font-medium"
+                      title="Mostrar pista rápida"
+                      aria-label="Mostrar pista rápida"
+                    >
+                      <Lightbulb className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                      <span className="hidden sm:inline">Pista</span>
+                    </button>
+                  )}
                 <button
                   onClick={() => setMobileFocusMode((v) => !v)}
                   className="lg:hidden min-w-[36px] h-[36px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center text-xs font-medium"
@@ -1673,6 +1894,7 @@ function AppContent() {
                       ...(canUseLiveAnalysis ? ([{ id: 'analysis', label: 'Análisis' }] as const) : []),
                       { id: 'moves', label: `Jugadas (${liveState.history.length})` },
                       ...(playMode === 'bot' ? ([{ id: 'bot', label: 'Motor' }] as const) : []),
+                      ...(!inActiveMatch ? ([{ id: 'puzzles', label: `Táctica (${solvedPuzzles.length}/${TACTICAL_PUZZLES.length})` }] as const) : []),
                       ...(!inActiveMatch && savedGames.length > 0 ? ([{ id: 'saved', label: 'Guardadas' }] as const) : []),
                     ] as const
                   ).map((t) => (
@@ -1932,6 +2154,25 @@ function AppContent() {
                       </div>
                     </div>
 
+                    {(captured.white.length > 0 || captured.black.length > 0) && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded-lg bg-black/[0.025] dark:bg-white/[0.03] border border-black/5 dark:border-white/5">
+                        <div className="flex items-center -space-x-1.5 min-h-[20px]">
+                          {captured.white.map((pt, idx) => (
+                            <span key={`w-${idx}`} className="w-4.5 h-4.5 inline-block">
+                              <ChessPiece type={pt} color="b" pieceSet={settings.pieceSet} />
+                            </span>
+                          ))}
+                        </div>
+                        <div className="flex items-center -space-x-1.5 min-h-[20px]">
+                          {captured.black.map((pt, idx) => (
+                            <span key={`b-${idx}`} className="w-4.5 h-4.5 inline-block">
+                              <ChessPiece type={pt} color="w" pieceSet={settings.pieceSet} />
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
                     {liveState.history.length === 0 ? (
                       <p className="text-xs text-neutral-500 py-4 text-center">
                         Realiza la primera jugada en el tablero.
@@ -2035,6 +2276,83 @@ function AppContent() {
                           <div className="text-[10px] text-neutral-500 truncate px-1">{lv.name}</div>
                         </button>
                       ))}
+                    </div>
+                    <div className="pt-2 border-t border-black/8 dark:border-white/8 flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-xs font-medium flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300">
+                        <Clock className="w-3.5 h-3.5 text-emerald-600" /> Reloj local
+                      </span>
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {LOCAL_CLOCK_PRESETS.map((cp) => (
+                          <button
+                            key={cp.id}
+                            onClick={() => {
+                              setClockPresetId(cp.id);
+                              setClockWhiteSec(cp.seconds);
+                              setClockBlackSec(cp.seconds);
+                              showToast(cp.id === 'off' ? 'Reloj desactivado.' : `Reloj ajustado a ${cp.label}.`);
+                            }}
+                            className={`px-2 py-1 rounded-md text-[11px] font-mono border transition-colors ${
+                              clockPresetId === cp.id
+                                ? 'border-emerald-600 bg-emerald-600/12 text-emerald-800 dark:text-emerald-300 font-semibold'
+                                : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
+                            }`}
+                          >
+                            {cp.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {dockTab === 'puzzles' && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold">
+                        Entrenamiento táctico ({solvedPuzzles.length}/{TACTICAL_PUZZLES.length})
+                      </span>
+                      {activePuzzleId && (
+                        <button
+                          onClick={() => {
+                            const idx = TACTICAL_PUZZLES.findIndex((p) => p.id === activePuzzleId);
+                            const next = TACTICAL_PUZZLES[(idx + 1) % TACTICAL_PUZZLES.length];
+                            loadTacticalPuzzle(next.id);
+                          }}
+                          className="px-2 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-medium"
+                        >
+                          Siguiente
+                        </button>
+                      )}
+                    </div>
+                    {activePuzzleId && puzzleHintVisible && (
+                      <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-900 dark:text-emerald-200">
+                        {TACTICAL_PUZZLES.find((p) => p.id === activePuzzleId)?.hint}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {TACTICAL_PUZZLES.map((p) => {
+                        const solved = solvedPuzzles.includes(p.id);
+                        const active = activePuzzleId === p.id;
+                        return (
+                          <button
+                            key={p.id}
+                            onClick={() => loadTacticalPuzzle(p.id)}
+                            className={`text-left p-2 rounded-lg border transition-colors flex items-center justify-between gap-2 ${
+                              active
+                                ? 'border-emerald-600 bg-emerald-600/12'
+                                : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium truncate">{p.title}</div>
+                              <div className="text-[10px] text-neutral-500">
+                                {p.theme} · {p.difficulty}
+                              </div>
+                            </div>
+                            {solved && <Check className="w-4 h-4 text-emerald-600 shrink-0" />}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
