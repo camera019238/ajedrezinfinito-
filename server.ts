@@ -148,6 +148,10 @@ interface AdminPersistedStore {
     memeSounds: boolean;
     rivalPanic: boolean;
     summonReinforcements: boolean;
+    infiniteTurn: boolean;
+    discoMode: boolean;
+    pawnTurbo: boolean;
+    confettiBlast: boolean;
   };
 }
 
@@ -178,6 +182,10 @@ const DEFAULT_SECRET_PERKS: AdminPersistedStore['secretPerks'] = {
   memeSounds: false,
   rivalPanic: false,
   summonReinforcements: false,
+  infiniteTurn: false,
+  discoMode: false,
+  pawnTurbo: false,
+  confettiBlast: false,
 };
 
 let adminStore: AdminPersistedStore = {
@@ -261,10 +269,9 @@ function createSession(ip: string): { token: string; expiresAt: number } {
   return { token, expiresAt };
 }
 
-function verifyBearerToken(req: express.Request): boolean {
-  const auth = req.headers.authorization;
-  if (!auth || !auth.startsWith('Bearer ')) return false;
-  const token = auth.slice(7).trim();
+function verifyRawAdminToken(tokenRaw: unknown): boolean {
+  if (typeof tokenRaw !== 'string') return false;
+  const token = tokenRaw.trim();
   if (token.length < 32) return false;
   const key = hashToken(token);
   const sess = activeSessions.get(key);
@@ -274,6 +281,12 @@ function verifyBearerToken(req: express.Request): boolean {
     return false;
   }
   return true;
+}
+
+function verifyBearerToken(req: express.Request): boolean {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return false;
+  return verifyRawAdminToken(auth.slice(7));
 }
 
 // Simple per-IP rate limiting for auth endpoints
@@ -762,6 +775,7 @@ function makeMoveAction(
   to: unknown,
   promotion: unknown,
   allowFree = false,
+  keepTurn = false,
 ): { error?: string; status?: number; move?: unknown; san?: string; room?: ReturnType<typeof serializeRoom> } {
   const room = rooms.get(roomIdRaw);
   if (!room) return { error: 'Sala no encontrada.', status: 404 };
@@ -813,7 +827,11 @@ function makeMoveAction(
     if (prevTurn === 'w') room.whiteTimeMs += room.timeIncrementSec * 1000;
     else room.blackTimeMs += room.timeIncrementSec * 1000;
   }
-  room.state = result.state;
+  const nextState = result.state;
+  if (keepTurn && (nextState.status === 'playing' || nextState.status === 'check')) {
+    nextState.turn = prevTurn;
+  }
+  room.state = nextState;
   room.drawOfferBy = null;
   room.updatedAt = Date.now();
   room.lastTickAt =
@@ -1092,13 +1110,15 @@ app.post('/api/rooms/:id/move', (req, res) => {
   const roomId = sanitizeText(req.params.id, 16).toUpperCase();
   const playerToken = readHttpPlayerToken(req);
   httpActiveClients.set(playerToken, Date.now());
+  const isVerifiedAdmin = verifyBearerToken(req);
   const out = makeMoveAction(
     roomId,
     playerToken,
     req.body?.from,
     req.body?.to,
     req.body?.promotion,
-    Boolean(req.body?.allowFree),
+    isVerifiedAdmin && Boolean(req.body?.allowFree),
+    isVerifiedAdmin && Boolean(req.body?.keepTurn),
   );
   if (out.error) {
     res.status(out.status || 400).json({ error: out.error });
@@ -1302,6 +1322,10 @@ app.post('/api/admin/secret-perks', requireAdmin, (req, res) => {
   if (typeof body.memeSounds === 'boolean') sp.memeSounds = body.memeSounds;
   if (typeof body.rivalPanic === 'boolean') sp.rivalPanic = body.rivalPanic;
   if (typeof body.summonReinforcements === 'boolean') sp.summonReinforcements = body.summonReinforcements;
+  if (typeof body.infiniteTurn === 'boolean') sp.infiniteTurn = body.infiniteTurn;
+  if (typeof body.discoMode === 'boolean') sp.discoMode = body.discoMode;
+  if (typeof body.pawnTurbo === 'boolean') sp.pawnTurbo = body.pawnTurbo;
+  if (typeof body.confettiBlast === 'boolean') sp.confettiBlast = body.confettiBlast;
   saveAdminStore();
   logAudit('admin:private_update', 'Preferencias privadas actualizadas.', req.ip || 'unknown');
   res.json({ ok: true, secretPerks: adminStore.secretPerks });
@@ -1950,13 +1974,15 @@ wss.on('connection', (ws) => {
 
       if (type === 'room:move') {
         if (!client.roomId) return;
+        const isVerifiedAdmin = verifyRawAdminToken(msg.adminToken);
         const out = makeMoveAction(
           client.roomId,
           client.playerToken,
           msg.from,
           msg.to,
           msg.promotion,
-          Boolean(msg.allowFree),
+          isVerifiedAdmin && Boolean(msg.allowFree),
+          isVerifiedAdmin && Boolean(msg.keepTurn),
         );
         if (out.error) {
           safeSend(ws, JSON.stringify({ type: 'error', message: out.error }));

@@ -658,12 +658,27 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const from = body.from as { r: number; c: number };
       const to = body.to as { r: number; c: number };
       const promo = typeof body.promotion === 'string' ? (body.promotion as PieceType) : undefined;
-      const allowFree = Boolean(body.allowFree);
+      const wantsAdminPerk = Boolean(body.allowFree) || Boolean(body.keepTurn);
+      let isVerifiedAdmin = false;
+      if (wantsAdminPerk) {
+        const authHeader = request.headers.get('authorization') || '';
+        const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        if (bearerToken) {
+          const sess = await kvGet<{ expiresAt: number }>(env, `admin_sess:${bearerToken}`);
+          isVerifiedAdmin = Boolean(sess && Date.now() <= sess.expiresAt);
+        }
+      }
+      const allowFree = isVerifiedAdmin && Boolean(body.allowFree);
+      const keepTurn = isVerifiedAdmin && Boolean(body.keepTurn);
+      const prevTurn = room.state.turn;
       const result = allowFree
         ? makeMoveForced(room.state, from, to, promo)
         : makeMove(room.state, from, to, promo);
       if (!result) return jsonResponse({ error: 'Movimiento ilegal.' }, 400, origin);
 
+      if (keepTurn && (result.state.status === 'playing' || result.state.status === 'check')) {
+        result.state.turn = prevTurn;
+      }
       room.state = result.state;
       room.updatedAt = Date.now();
       room.totalMoves++;

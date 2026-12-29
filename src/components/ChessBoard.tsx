@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { FILES, findKing, getLegalMoves, isKingInCheck } from '../chess/engine.ts';
 import type {
   Arrow,
@@ -120,6 +121,8 @@ interface ChessBoardProps {
   boardShakeKey?: number;
   summoningPiece?: PieceType | null;
   onSummonDrop?: (coord: Coord) => void;
+  secretFilter?: 'none' | 'matrix' | 'disco' | 'retro';
+  confettiKey?: number | null;
 }
 
 export const ChessBoard: React.FC<ChessBoardProps> = ({
@@ -155,12 +158,15 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   boardShakeKey = 0,
   summoningPiece = null,
   onSummonDrop,
+  secretFilter = 'none',
+  confettiKey = null,
 }) => {
   const { rows, cols, board, turn } = state;
   const boardRef = useRef<HTMLDivElement | null>(null);
 
   const [selected, setSelected] = useState<Coord | null>(null);
   const [draggingFrom, setDraggingFrom] = useState<Coord | null>(null);
+  const [isDragActive, setIsDragActive] = useState(false);
   const [dragBoardSize, setDragBoardSize] = useState<{ width: number; height: number } | null>(null);
   const [hoverCoord, setHoverCoord] = useState<Coord | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{
@@ -191,6 +197,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const lastDraggedMoveKeyRef = useRef<string | null>(null);
   const dragGhostRef = useRef<HTMLDivElement | null>(null);
   const dragStartClientRef = useRef<{ x: number; y: number } | null>(null);
+  const dragPointerTypeRef = useRef<string>('mouse');
+  const hasDraggedRef = useRef(false);
+  const lastDragHoverRef = useRef<Coord | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const pendingDragPointRef = useRef<{ x: number; y: number } | null>(null);
   const slideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -199,6 +208,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   React.useEffect(() => {
     setSelected(null);
     setDraggingFrom(null);
+    setIsDragActive(false);
+    hasDraggedRef.current = false;
+    lastDragHoverRef.current = null;
     setDragBoardSize(null);
     setHoverCoord(null);
     setPendingPromotion(null);
@@ -218,24 +230,39 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     };
   }, []);
 
-  // Position ghost immediately on drag start before first paint
+  const getDragTargetPoint = (clientX: number, clientY: number) => {
+    const isTouch = dragPointerTypeRef.current === 'touch';
+    const scale = isTouch ? 1.18 : 1.12;
+    return { x: clientX, y: clientY, scale };
+  };
+
+  // Position ghost immediately once an actual drag becomes active before first paint
   useLayoutEffect(() => {
+    if (!isDragActive) return;
     const ghost = dragGhostRef.current;
-    const pt = dragStartClientRef.current;
-    if (ghost && pt) {
-      ghost.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0) translate(-50%, -50%) scale(1.12)`;
+    const raw = pendingDragPointRef.current ?? dragStartClientRef.current;
+    if (ghost && raw) {
+      const target = getDragTargetPoint(raw.x, raw.y);
+      ghost.style.transform = `translate3d(${target.x}px, ${target.y}px, 0) translate(-50%, -50%) scale(${target.scale})`;
+      const nextHover = clientToCoord(target.x, target.y);
+      lastDragHoverRef.current = nextHover;
+      setHoverCoord(nextHover);
     }
-  }, [draggingFrom, dragBoardSize]);
+  }, [isDragActive, dragBoardSize, rows]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Global safety cleanup so a dragged piece can never get stuck floating
   React.useEffect(() => {
     if (!draggingFrom && !rightDragStart) return;
     const clearDrag = () => {
       setDraggingFrom(null);
+      setIsDragActive(false);
+      hasDraggedRef.current = false;
+      lastDragHoverRef.current = null;
       setDragBoardSize(null);
       setHoverCoord(null);
       setRightDragStart(null);
       dragStartClientRef.current = null;
+      pendingDragPointRef.current = null;
     };
     window.addEventListener('blur', clearDrag);
     window.addEventListener('pointercancel', clearDrag);
@@ -573,7 +600,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (canPickPiece) {
       setSelected(coord);
       setDraggingFrom(coord);
+      setIsDragActive(false);
+      hasDraggedRef.current = false;
+      dragPointerTypeRef.current = e.pointerType || 'mouse';
       dragStartClientRef.current = { x: e.clientX, y: e.clientY };
+      pendingDragPointRef.current = { x: e.clientX, y: e.clientY };
       const rect = boardRef.current?.getBoundingClientRect();
       if (rect && rect.width > 0 && rect.height > 0) {
         setDragBoardSize({ width: rect.width, height: rect.height });
@@ -591,16 +622,26 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const handlePointerMove = (e: React.PointerEvent) => {
     if (draggingFrom) {
       pendingDragPointRef.current = { x: e.clientX, y: e.clientY };
+      if (!hasDraggedRef.current) {
+        const start = dragStartClientRef.current;
+        if (!start || Math.hypot(e.clientX - start.x, e.clientY - start.y) < 8) {
+          return;
+        }
+        hasDraggedRef.current = true;
+        setIsDragActive(true);
+      }
+      const target = getDragTargetPoint(e.clientX, e.clientY);
+      const ghost = dragGhostRef.current;
+      if (ghost) {
+        ghost.style.transform = `translate3d(${target.x}px, ${target.y}px, 0) translate(-50%, -50%) scale(${target.scale})`;
+      }
       if (dragRafRef.current === null) {
         dragRafRef.current = requestAnimationFrame(() => {
           dragRafRef.current = null;
           const pt = pendingDragPointRef.current;
-          const ghost = dragGhostRef.current;
-          if (pt && ghost) {
-            ghost.style.transform = `translate3d(${pt.x}px, ${pt.y}px, 0) translate(-50%, -50%) scale(1.15)`;
-          }
           if (pt) {
             const nextHover = clientToCoord(pt.x, pt.y);
+            lastDragHoverRef.current = nextHover;
             setHoverCoord((prev) =>
               prev?.r === nextHover?.r && prev?.c === nextHover?.c ? prev : nextHover,
             );
@@ -647,18 +688,25 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     }
 
     if (draggingFrom) {
-      const dropCoord = clientToCoord(e.clientX, e.clientY);
-      if (dropCoord && (dropCoord.r !== draggingFrom.r || dropCoord.c !== draggingFrom.c)) {
-        lastDraggedMoveKeyRef.current = `${draggingFrom.r},${draggingFrom.c}->${dropCoord.r},${dropCoord.c}`;
-        const moved = tryExecuteMove(draggingFrom, dropCoord, true);
-        if (!moved) {
-          lastDraggedMoveKeyRef.current = null;
+      const didDrag = hasDraggedRef.current;
+      if (didDrag) {
+        const dropCoord = clientToCoord(e.clientX, e.clientY);
+        if (dropCoord && (dropCoord.r !== draggingFrom.r || dropCoord.c !== draggingFrom.c)) {
+          lastDraggedMoveKeyRef.current = `${draggingFrom.r},${draggingFrom.c}->${dropCoord.r},${dropCoord.c}`;
+          const moved = tryExecuteMove(draggingFrom, dropCoord, true);
+          if (!moved) {
+            lastDraggedMoveKeyRef.current = null;
+          }
         }
       }
       setDraggingFrom(null);
+      setIsDragActive(false);
+      hasDraggedRef.current = false;
+      lastDragHoverRef.current = null;
       setDragBoardSize(null);
       setHoverCoord(null);
       dragStartClientRef.current = null;
+      pendingDragPointRef.current = null;
     }
   };
 
@@ -701,11 +749,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const aspectRatio = `${cols} / ${rows}`;
 
   return (
-    <div className="flex items-stretch gap-2 w-full select-none touch-none">
+    <div className="flex items-stretch gap-1 sm:gap-2 w-full select-none touch-none">
       {/* Evaluation Bar */}
       {settings.showEvalBar && !editorMode && (
         <div
-          className="relative w-3.5 sm:w-4.5 rounded-sm overflow-hidden shrink-0 border border-black/15 dark:border-white/15 bg-neutral-900"
+          className="relative w-2.5 sm:w-4 rounded-sm overflow-hidden shrink-0 border border-black/15 dark:border-white/15 bg-neutral-900"
           title="Evaluación del motor"
           aria-label="Barra de evaluación"
         >
@@ -723,8 +771,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
       {/* Board Frame */}
       <div
-        className={`relative flex-1 min-w-0 p-1.5 sm:p-2 shadow-[0_10px_30px_rgba(0,0,0,0.16)] transition-colors duration-200 ${
+        className={`relative flex-1 min-w-0 p-0.5 sm:p-2 shadow-[0_10px_30px_rgba(0,0,0,0.16)] transition-all duration-200 ${
           boardShakeKey ? 'anim-board-shake' : ''
+        } ${
+          secretFilter === 'matrix'
+            ? 'board-secret-matrix'
+            : secretFilter === 'disco'
+              ? 'board-secret-disco'
+              : secretFilter === 'retro'
+                ? 'board-secret-retro'
+                : ''
         }`}
         style={{
           backgroundColor: theme.frame,
@@ -774,7 +830,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 selectedMoves.some((m) => m.to.r === r && m.to.c === c);
               const isHover = hoverCoord?.r === r && hoverCoord?.c === c && draggingFrom !== null;
               const highlightColor = highlights[`${r}-${c}`];
-              const isBeingDragged = draggingFrom?.r === r && draggingFrom?.c === c;
+              const isBeingDragged = isDragActive && draggingFrom?.r === r && draggingFrom?.c === c;
               const showBurst =
                 captureBurstKey !== null &&
                 effectiveLastMove?.to.r === r &&
@@ -813,7 +869,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   )}
 
                   {isHover && (
-                    <div className="absolute inset-0 pointer-events-none ring-2 ring-inset ring-white/80" />
+                    <div className="absolute inset-0 pointer-events-none ring-[4px] ring-inset ring-white bg-white/20 z-20" />
                   )}
 
                   {/* Capture burst ripple */}
@@ -1035,24 +1091,26 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             </svg>
           )}
 
-          {/* Dragging Floating Piece (Direct GPU transform ref) */}
-          {draggedPiece && dragBoardSize && (
-            <div
-              ref={dragGhostRef}
-              className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
-              style={{
-                width: `${dragBoardSize.width / Math.max(1, cols)}px`,
-                height: `${dragBoardSize.height / Math.max(1, rows)}px`,
-                filter: 'drop-shadow(0 12px 16px rgba(0,0,0,0.32))',
-              }}
-            >
-              <ChessPiece
-                type={draggedPiece.type}
-                color={draggedPiece.color}
-                pieceSet={settings.pieceSet}
-              />
-            </div>
-          )}
+          {/* Dragging Floating Piece (Portaled to body so board filters/transforms never offset fixed coords) */}
+          {isDragActive && draggedPiece && dragBoardSize && typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={dragGhostRef}
+                className="pointer-events-none fixed top-0 left-0 z-[9999] will-change-transform"
+                style={{
+                  width: `${dragBoardSize.width / Math.max(1, cols)}px`,
+                  height: `${dragBoardSize.height / Math.max(1, rows)}px`,
+                  filter: 'drop-shadow(0 12px 16px rgba(0,0,0,0.34))',
+                }}
+              >
+                <ChessPiece
+                  type={draggedPiece.type}
+                  color={draggedPiece.color}
+                  pieceSet={settings.pieceSet}
+                />
+              </div>,
+              document.body,
+            )}
 
           {/* Pawn Promotion Picker */}
           {pendingPromotion && (
@@ -1145,6 +1203,27 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               </div>
             );
           })()}
+          {/* Secret Confetti Celebration Layer */}
+          {confettiKey && (
+            <div key={confettiKey} className="absolute inset-0 z-45 pointer-events-none overflow-hidden">
+              {Array.from({ length: 18 }).map((_, i) => {
+                const angle = (i / 18) * Math.PI * 2;
+                const dist = 55 + (i % 4) * 28;
+                const colors = ['#f59e0b', '#10b981', '#ec4899', '#3b82f6', '#a855f7', '#ef4444'];
+                return (
+                  <span
+                    key={i}
+                    className="absolute top-1/2 left-1/2 w-2 h-2 rounded-xs anim-confetti-piece"
+                    style={{
+                      backgroundColor: colors[i % colors.length],
+                      ['--cx' as string]: `${Math.round(Math.cos(angle) * dist)}px`,
+                      ['--cy' as string]: `${Math.round(Math.sin(angle) * dist - 20)}px`,
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
         </div>
         {secretEvalText && (
           <span

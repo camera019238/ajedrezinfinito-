@@ -1,9 +1,11 @@
 import {
   BookOpen,
+  ChevronDown,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ClipboardCheck,
   Copy,
   Download,
@@ -11,7 +13,9 @@ import {
   FlipVertical2,
   History,
   Lock,
+  Maximize2,
   Microscope,
+  Minimize2,
   Palette,
   Pause,
   PenTool,
@@ -202,6 +206,13 @@ function AppContent() {
   const [summoningPiece, setSummoningPiece] = useState<PieceType | null>(null);
   const [rivalPanicText, setRivalPanicText] = useState<string | null>(null);
   const [showBribeModal, setShowBribeModal] = useState(false);
+  const [confettiKey, setConfettiKey] = useState<number | null>(null);
+  const [secretFilter, setSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>('none');
+  const [stealthToolbarHidden, setStealthToolbarHidden] = useState(false);
+  const [mobileDockOpen, setMobileDockOpen] = useState(false);
+  const [mobileFocusMode, setMobileFocusMode] = useState(false);
+  const titleTapCountRef = useRef<{ count: number; last: number }>({ count: 0, last: 0 });
+  const konamiIdxRef = useRef(0);
 
   // History archive (local fallback + Firebase cloud + independent server account)
   const [localSavedGames, setLocalSavedGames] = useState<SavedGame[]>(loadSavedGames);
@@ -394,12 +405,20 @@ function AppContent() {
 
   const adminUnlockedAnalysis = Boolean(adminToken && adminPerks.unlockLiveAnalysis);
   const canUseLiveAnalysis = !isGameInProgress || isLiveGameFinished || adminUnlockedAnalysis;
+  const inActiveMatch = isGameInProgress && !isLiveGameFinished;
   const canUndoNow =
     liveState.history.length > 0 &&
     (playMode !== 'bot' ||
       !isGameInProgress ||
       isLiveGameFinished ||
       Boolean(adminToken && adminPerks.extraUndoEnabled));
+
+  // Automatically hide the locked analysis tab while a match is underway
+  useEffect(() => {
+    if (inActiveMatch && !canUseLiveAnalysis && (dockTab === 'analysis' || dockTab === 'saved')) {
+      setDockTab('moves');
+    }
+  }, [inActiveMatch, canUseLiveAnalysis, dockTab]);
 
   const updateSettings = useCallback((patch: Partial<VisualSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -588,6 +607,38 @@ function AppContent() {
         nextGameState = blastState;
       }
 
+      // Pawn Turbo: auto-promote every moved pawn to a Queen
+      if (adminToken && adminPerks.pawnTurbo && result.move.piece.type === 'p' && !result.move.promotion) {
+        const promoState = cloneGameState(nextGameState);
+        promoState.board[result.move.to.r][result.move.to.c] = {
+          type: 'q',
+          color: result.move.piece.color,
+        };
+        nextGameState = promoState;
+        soundEngine.playMeme('magic', 0.6);
+      }
+
+      // Infinite Turn: keep the turn on the same player
+      if (
+        adminToken &&
+        adminPerks.infiniteTurn &&
+        (nextGameState.status === 'playing' || nextGameState.status === 'check')
+      ) {
+        const keepState = cloneGameState(nextGameState);
+        keepState.turn = baseState.turn;
+        nextGameState = keepState;
+      }
+
+      // Confetti Blast on capture or check
+      if (
+        adminToken &&
+        adminPerks.confettiBlast &&
+        (result.move.captured || nextGameState.status === 'check' || nextGameState.status === 'checkmate')
+      ) {
+        setConfettiKey(Date.now());
+        setTimeout(() => setConfettiKey(null), 1100);
+      }
+
       // Rival Panic quote
       if (adminToken && adminPerks.rivalPanic) {
         const randomQuote = PANIC_QUOTES[Math.floor(Math.random() * PANIC_QUOTES.length)];
@@ -632,6 +683,9 @@ function AppContent() {
       adminPerks.allowIllegalMoves,
       adminPerks.nuclearPawn,
       adminPerks.rivalPanic,
+      adminPerks.pawnTurbo,
+      adminPerks.infiniteTurn,
+      adminPerks.confettiBlast,
       PANIC_QUOTES,
       showToast,
     ],
@@ -728,6 +782,87 @@ function AppContent() {
     setRivalPanicText('(╯°□°)╯ ¡EL RIVAL HA VOLCADO EL TABLERO!');
     showToast(`💥 (╯°□°)╯︵ ┻━┻ ¡Has volcado el tablero! ${removed} piezas rivales salieron volando.`);
   };
+
+  const triggerConfetti = useCallback(() => {
+    setConfettiKey(Date.now());
+    setTimeout(() => setConfettiKey(null), 1100);
+    soundEngine.playMeme('magic', 0.45);
+  }, []);
+
+  const cycleSecretFilter = useCallback(() => {
+    setSecretFilter((prev) => {
+      const order: ('none' | 'matrix' | 'disco' | 'retro')[] = ['none', 'matrix', 'disco', 'retro'];
+      const next = order[(order.indexOf(prev) + 1) % order.length];
+      const labels: Record<typeof next, string> = {
+        none: 'Perfil visual restaurado.',
+        matrix: 'Perfil oculto: Matrix CRT activado.',
+        disco: 'Perfil oculto: Neón Discoteca activado.',
+        retro: 'Perfil oculto: Arcade Retro activado.',
+      };
+      showToast(labels[next]);
+      return next;
+    });
+  }, [showToast]);
+
+  const handleTitleTap = () => {
+    const now = Date.now();
+    if (now - titleTapCountRef.current.last > 650) {
+      titleTapCountRef.current = { count: 1, last: now };
+    } else {
+      titleTapCountRef.current.count += 1;
+      titleTapCountRef.current.last = now;
+    }
+    if (titleTapCountRef.current.count >= 3) {
+      titleTapCountRef.current = { count: 0, last: 0 };
+      if (adminToken) {
+        setStealthToolbarHidden((h) => {
+          showToast(h ? 'Visor mostrado.' : 'Visor ocultado.');
+          return !h;
+        });
+      } else {
+        cycleSecretFilter();
+      }
+      return;
+    }
+    switchTab('play');
+  };
+
+  // Easter eggs & secret keyboard shortcuts (Konami code, Ctrl+Shift+H stealth, C confetti)
+  useEffect(() => {
+    const seq = ['ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ArrowLeft', 'ArrowRight', 'b', 'a'];
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setStealthToolbarHidden((h) => !h);
+        return;
+      }
+
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        triggerConfetti();
+        return;
+      }
+
+      const expected = seq[konamiIdxRef.current];
+      if (e.key === expected || e.key.toLowerCase() === expected.toLowerCase()) {
+        konamiIdxRef.current += 1;
+        if (konamiIdxRef.current === seq.length) {
+          konamiIdxRef.current = 0;
+          setSecretFilter((prev) => (prev === 'matrix' ? 'disco' : 'matrix'));
+          setConfettiKey(Date.now());
+          setTimeout(() => setConfettiKey(null), 1100);
+          soundEngine.playMeme('victory', 0.7);
+          showToast('Código secreto desbloqueado.');
+        }
+      } else {
+        konamiIdxRef.current = 0;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [triggerConfetti, showToast]);
 
   // Bot turn runner
   useEffect(() => {
@@ -1181,11 +1316,15 @@ function AppContent() {
       } flex flex-col bg-[#f6f5f2] dark:bg-[#121417] text-[#141619] dark:text-[#f2f4f7] transition-colors duration-200`}
     >
       {/* Top Bar Contract: 3 zones (Wordmark — Nav Links — Primary Action) */}
-      <header className="relative shrink-0 z-30 h-12 bg-[#f6f5f2] dark:bg-[#121417] border-b border-black/10 dark:border-white/10">
+      <header
+        className={`relative shrink-0 z-30 h-11 sm:h-12 bg-[#f6f5f2] dark:bg-[#121417] border-b border-black/10 dark:border-white/10 ${
+          mobileFocusMode ? 'hidden lg:block' : ''
+        }`}
+      >
         <div className="max-w-7xl h-full mx-auto px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-8">
           <button
-            onClick={() => switchTab('play')}
-            className="font-display text-sm sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left"
+            onClick={handleTitleTap}
+            className="font-display text-sm sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left select-none"
           >
             Ajedrez Infinito
           </button>
@@ -1210,8 +1349,8 @@ function AppContent() {
           </nav>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <PWAInstallButton />
-            <FirebaseAccountButton />
+            {!inActiveMatch && <PWAInstallButton />}
+            {!inActiveMatch && <FirebaseAccountButton />}
             <button
               onClick={() => {
                 startNewStandardGame(undefined, 'bot');
@@ -1225,8 +1364,8 @@ function AppContent() {
         </div>
       </header>
 
-      {/* Global Admin Announcement Banner */}
-      {announcement && (
+      {/* Global Admin Announcement Banner (hidden during active game) */}
+      {announcement && !inActiveMatch && (
         <div className="shrink-0 bg-emerald-700 text-white text-xs px-4 py-1.5">
           <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
             <span className="truncate">{announcement}</span>
@@ -1245,22 +1384,22 @@ function AppContent() {
       <main
         className={`flex-1 w-full max-w-6xl lg:max-w-[1440px] mx-auto ${
           isLockedViewport
-            ? 'min-h-0 flex flex-col overflow-hidden px-2 sm:px-4 lg:px-6 pt-2 lg:pt-3 pb-2 lg:pb-4'
+            ? 'min-h-0 flex flex-col overflow-hidden px-1 sm:px-4 lg:px-6 pt-1 sm:pt-2 lg:pt-3 pb-1 sm:pb-2 lg:pb-4'
             : 'px-3 sm:px-6 pt-4 pb-24 md:pb-8'
         }`}
       >
         {isPlayOrAnalysis && (
-          <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-2 lg:gap-6 overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-1.5 sm:gap-2 lg:gap-6 overflow-hidden">
             {/* LEFT / TOP COLUMN: Mode Bar + Board + Playback */}
-            <div className="flex-1 min-h-0 min-w-0 flex flex-col gap-2">
+            <div className="flex-1 min-h-0 min-w-0 flex flex-col gap-1 sm:gap-2">
             {/* Compact Top Mode & Status Bar */}
-            <div className="shrink-0 flex items-center justify-between gap-2">
+            <div className={`shrink-0 items-center justify-between gap-1.5 px-1 sm:px-0 ${mobileFocusMode ? 'hidden lg:flex' : 'flex'}`}>
               <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-black/5 dark:bg-white/5 overflow-x-auto">
                 {(
                   [
                     { id: 'bot', label: 'Motor' },
                     { id: 'local', label: '2 jug.' },
-                    { id: 'analysis', label: 'Análisis' },
+                    ...(!inActiveMatch || canUseLiveAnalysis ? ([{ id: 'analysis', label: 'Análisis' }] as const) : []),
                   ] as const
                 ).map((m) => {
                   const locked = m.id === 'analysis' && !canUseLiveAnalysis;
@@ -1306,11 +1445,28 @@ function AppContent() {
                   </button>
                 )}
                 {playMode === 'bot' && <span aria-hidden="true">·</span>}
-                <span className="font-mono font-semibold text-neutral-900 dark:text-white tabular-nums shrink-0 hidden sm:inline">
+                <button
+                  type="button"
+                  onDoubleClick={cycleSecretFilter}
+                  title="Doble toque para cambiar perfil visual"
+                  className="font-mono font-semibold text-neutral-900 dark:text-white tabular-nums shrink-0 select-none"
+                >
                   {displayedState.cols}×{displayedState.rows}
-                </span>
+                </button>
+                {captured.advantage !== 0 && (
+                  <span
+                    className={`font-mono font-semibold tabular-nums shrink-0 px-1 rounded text-[10px] ${
+                      captured.advantage > 0
+                        ? 'bg-neutral-200 dark:bg-neutral-700 text-neutral-900 dark:text-white'
+                        : 'bg-neutral-800 dark:bg-neutral-200 text-white dark:text-neutral-900'
+                    }`}
+                    title="Ventaja de material"
+                  >
+                    {captured.advantage > 0 ? `+${captured.advantage}` : captured.advantage}
+                  </span>
+                )}
                 <span aria-hidden="true" className="hidden sm:inline">·</span>
-                <span className="truncate">{statusText}</span>
+                <span className="truncate hidden sm:inline">{statusText}</span>
               </div>
             </div>
 
@@ -1328,6 +1484,9 @@ function AppContent() {
               onSummonPieceSelect={setSummoningPiece}
               summoningPiece={summoningPiece}
               onFlipTable={handleFlipTable}
+              onCycleVisualFilter={cycleSecretFilter}
+              onTriggerConfetti={triggerConfetti}
+              stealthHidden={stealthToolbarHidden}
               onToast={showToast}
             />
 
@@ -1387,16 +1546,22 @@ function AppContent() {
                 boardShakeKey={boardShakeKey}
                 summoningPiece={summoningPiece}
                 onSummonDrop={handleSummonDrop}
+                secretFilter={
+                  adminToken && adminPerks.discoMode && secretFilter === 'none'
+                    ? 'disco'
+                    : secretFilter
+                }
+                confettiKey={confettiKey}
               />
             </BoardFitFrame>
 
             {/* Compact Playback & Quick Actions Strip */}
-            <div className="shrink-0 flex items-center justify-between gap-1.5 max-w-3xl w-full mx-auto">
+            <div className="shrink-0 flex items-center justify-between gap-1 px-0.5 sm:px-0 max-w-3xl w-full mx-auto">
               <div className="flex items-center gap-1">
                 <button
                   onClick={() => setViewPly(0)}
                   disabled={viewPly === 0}
-                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
                   aria-label="Inicio"
                 >
                   <ChevronFirst className="w-4 h-4" />
@@ -1404,7 +1569,7 @@ function AppContent() {
                 <button
                   onClick={() => setViewPly((p) => Math.max(0, p - 1))}
                   disabled={viewPly === 0}
-                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
                   aria-label="Jugada anterior"
                 >
                   <ChevronLeft className="w-4 h-4" />
@@ -1412,7 +1577,7 @@ function AppContent() {
                 <button
                   onClick={() => setViewPly((p) => Math.min(liveState.history.length, p + 1))}
                   disabled={viewPly >= liveState.history.length}
-                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
                   aria-label="Jugada siguiente"
                 >
                   <ChevronRight className="w-4 h-4" />
@@ -1420,7 +1585,7 @@ function AppContent() {
                 <button
                   onClick={() => setViewPly(liveState.history.length)}
                   disabled={viewPly >= liveState.history.length}
-                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
+                  className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center justify-center"
                   aria-label="Final"
                 >
                   <ChevronLast className="w-4 h-4" />
@@ -1429,76 +1594,100 @@ function AppContent() {
 
               <div className="flex items-center gap-1">
                 <button
+                  onClick={() => setMobileFocusMode((v) => !v)}
+                  className="lg:hidden min-w-[36px] h-[36px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center text-xs font-medium"
+                  title={mobileFocusMode ? 'Salir de pantalla completa' : 'Ampliar tablero'}
+                  aria-label={mobileFocusMode ? 'Salir de pantalla completa' : 'Ampliar tablero'}
+                >
+                  {mobileFocusMode ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
+                <button
                   onClick={() => setFlipped((f) => !f)}
-                  className="min-w-[34px] h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1 text-xs font-medium"
+                  className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1 text-xs font-medium"
                   title="Girar tablero (tecla F)"
                 >
-                  <FlipVertical2 className="w-3.5 h-3.5" />
+                  <FlipVertical2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden sm:inline">Girar</span>
                 </button>
                 <button
                   onClick={() => setDrawMode((d) => !d)}
-                  className={`min-w-[34px] h-[34px] px-2 rounded-lg border flex items-center gap-1 text-xs font-medium transition-colors ${
+                  className={`min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] px-2 rounded-lg border flex items-center gap-1 text-xs font-medium transition-colors ${
                     drawMode
                       ? 'border-amber-500 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                       : 'border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5'
                   }`}
                   title="Dibujar flechas"
                 >
-                  <PenTool className="w-3.5 h-3.5" />
+                  <PenTool className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden sm:inline">Flechas</span>
                 </button>
-                <button
-                  onClick={handleUndoMove}
-                  disabled={!canUndoNow}
-                  className="min-w-[34px] h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 flex items-center gap-1 text-xs font-medium"
-                  title="Deshacer jugada"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Deshacer</span>
-                </button>
-                {isGameInProgress && !isLiveGameFinished && (
+                {canUndoNow && (
+                  <button
+                    onClick={handleUndoMove}
+                    className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] px-2 rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1 text-xs font-medium"
+                    title="Deshacer jugada"
+                  >
+                    <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                    <span className="hidden sm:inline">Deshacer</span>
+                  </button>
+                )}
+                {inActiveMatch && (
                   <button
                     onClick={handleResign}
-                    className="min-w-[34px] h-[34px] px-2 rounded-lg border border-red-500/30 text-red-700 dark:text-red-300 hover:bg-red-500/10 flex items-center gap-1 text-xs font-medium"
+                    className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] px-2 rounded-lg border border-red-500/30 text-red-700 dark:text-red-300 hover:bg-red-500/10 flex items-center gap-1 text-xs font-medium"
                     title="Rendirse y desbloquear análisis"
                   >
-                    <Flag className="w-3.5 h-3.5" />
+                    <Flag className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     <span className="hidden sm:inline">Rendirse</span>
                   </button>
                 )}
-                <button
-                  onClick={() => startNewStandardGame(initialState)}
-                  className="min-w-[34px] h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center"
-                  title="Reiniciar esta posición"
-                  aria-label="Reiniciar posición"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                </button>
+                {!inActiveMatch && (
+                  <button
+                    onClick={() => startNewStandardGame(initialState)}
+                    className="min-w-[36px] h-[36px] sm:min-w-[34px] sm:h-[34px] rounded-lg border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center"
+                    title="Reiniciar esta posición"
+                    aria-label="Reiniciar posición"
+                  >
+                    <RotateCcw className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  </button>
+                )}
               </div>
             </div>
             </div>
 
-            {/* BOTTOM (Mobile) / RIGHT SIDEBAR (Desktop) Panel */}
-            <section className="shrink-0 h-[34%] sm:h-[32%] min-h-[162px] max-h-[250px] max-w-4xl w-full mx-auto lg:h-full lg:max-h-none lg:w-[400px] xl:w-[440px] lg:mx-0 bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex flex-col overflow-hidden">
+            {/* BOTTOM (Mobile collapsible for giant board!) / RIGHT SIDEBAR (Desktop) Panel */}
+            <section
+              className={`shrink-0 ${
+                mobileFocusMode
+                  ? 'hidden lg:flex'
+                  : mobileDockOpen
+                    ? 'flex h-[34%] sm:h-[32%] min-h-[168px] max-h-[260px]'
+                    : 'flex h-auto lg:h-full'
+              } max-w-4xl w-full mx-auto lg:h-full lg:max-h-none lg:w-[400px] xl:w-[440px] lg:mx-0 bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl flex-col overflow-hidden`}
+            >
               {/* Dock Tab Bar */}
-              <div className="shrink-0 flex items-center justify-between gap-2 px-2 lg:px-3 py-1 lg:py-2 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
+              <div className="shrink-0 flex items-center justify-between gap-1.5 px-2 lg:px-3 py-1 lg:py-2 border-b border-black/8 dark:border-white/8 bg-black/[0.015] dark:bg-white/[0.02]">
                 <div className="flex items-center gap-0.5 overflow-x-auto">
                   {(
                     [
-                      { id: 'analysis', label: 'Análisis' },
+                      ...(canUseLiveAnalysis ? ([{ id: 'analysis', label: 'Análisis' }] as const) : []),
                       { id: 'moves', label: `Jugadas (${liveState.history.length})` },
                       ...(playMode === 'bot' ? ([{ id: 'bot', label: 'Motor' }] as const) : []),
-                      ...(savedGames.length > 0 ? ([{ id: 'saved', label: 'Guardadas' }] as const) : []),
+                      ...(!inActiveMatch && savedGames.length > 0 ? ([{ id: 'saved', label: 'Guardadas' }] as const) : []),
                     ] as const
                   ).map((t) => (
                     <button
                       key={t.id}
-                      onClick={() => setDockTab(t.id)}
-                      className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                        dockTab === t.id
+                      onClick={() => {
+                        setDockTab(t.id);
+                        setMobileDockOpen(true);
+                      }}
+                      className={`min-h-[30px] px-2.5 rounded-md text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                        dockTab === t.id && mobileDockOpen
                           ? 'bg-emerald-700/12 text-emerald-800 dark:text-emerald-300'
-                          : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
+                          : dockTab === t.id
+                            ? 'lg:bg-emerald-700/12 lg:text-emerald-800 lg:dark:text-emerald-300 text-neutral-700 dark:text-neutral-200'
+                            : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
                       }`}
                     >
                       {t.label}
@@ -1506,8 +1695,17 @@ function AppContent() {
                   ))}
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {canUseLiveAnalysis ? (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setMobileDockOpen((o) => !o)}
+                    className="lg:hidden min-h-[28px] min-w-[28px] rounded-md border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center justify-center text-neutral-500"
+                    title={mobileDockOpen ? 'Plegar panel' : 'Desplegar panel'}
+                    aria-label={mobileDockOpen ? 'Plegar panel' : 'Desplegar panel'}
+                  >
+                    {mobileDockOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+                  </button>
+                  {canUseLiveAnalysis && (
                     <span
                       className={`font-mono text-xs font-semibold tabular-nums px-2 py-0.5 rounded ${
                         currentEvalCp >= 0
@@ -1517,35 +1715,29 @@ function AppContent() {
                     >
                       {evalText}
                     </span>
-                  ) : (
-                    <span className="font-mono text-[11px] text-neutral-400 px-1.5 py-0.5 flex items-center gap-1">
-                      <Lock className="w-3 h-3" /> En juego
-                    </span>
                   )}
-                  <button
-                    onClick={() => {
-                      if (!canUseLiveAnalysis) {
-                        showToast('Termina o ríndete en la partida para revisarla.');
-                        return;
-                      }
-                      setActiveTab('review');
-                      if (!reviewing && !reviewReport && liveState.history.length > 0) {
-                        runFullGameReview(reviewDepth);
-                      }
-                    }}
-                    disabled={(liveState.history.length === 0 && !reviewReport) || !canUseLiveAnalysis}
-                    className="min-h-[28px] px-2 rounded-md border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0"
-                  >
-                    <Sparkles className="w-3 h-3 text-emerald-600" />
-                    <span className="hidden sm:inline">
-                      {reviewing ? 'Revisando…' : reviewReport ? 'Ver revisión' : 'Revisar'}
-                    </span>
-                  </button>
+                  {canUseLiveAnalysis && (
+                    <button
+                      onClick={() => {
+                        setActiveTab('review');
+                        if (!reviewing && !reviewReport && liveState.history.length > 0) {
+                          runFullGameReview(reviewDepth);
+                        }
+                      }}
+                      disabled={liveState.history.length === 0 && !reviewReport}
+                      className="min-h-[28px] px-2 rounded-md border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 disabled:opacity-35 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="w-3 h-3 text-emerald-600" />
+                      <span className="hidden sm:inline">
+                        {reviewing ? 'Revisando…' : reviewReport ? 'Ver revisión' : 'Revisar'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* Dock Content Body (Internal scroll only if needed) */}
-              <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2">
+              {/* Dock Content Body (Internal scroll only if needed; collapsed on mobile by default so board is huge) */}
+              <div className={`${mobileDockOpen ? 'block' : 'hidden lg:block'} flex-1 min-h-0 overflow-y-auto px-3 py-2`}>
                 {dockTab === 'analysis' && !canUseLiveAnalysis ? (
                   <div className="h-full flex flex-col sm:flex-row items-center justify-between gap-3 px-2 py-2">
                     <div className="flex items-start gap-2.5 max-w-md">
@@ -2067,7 +2259,7 @@ function AppContent() {
       <nav
         aria-label="Navegación móvil"
         className={`md:hidden ${
-          isLockedViewport ? 'shrink-0' : 'fixed bottom-0 left-0 right-0'
+          mobileFocusMode ? 'hidden' : isLockedViewport ? 'shrink-0' : 'fixed bottom-0 left-0 right-0'
         } z-40 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-t border-black/10 dark:border-white/10 grid grid-cols-6 pb-safe`}
       >
         {navItems.map(({ id, mobileLabel, Icon }) => {

@@ -402,6 +402,10 @@ export interface AdminSecretPerks {
   memeSounds: boolean; // Efectos Meme MLG: Bocinas de aire, bonks, 808 sub-bass y fanfarrias absurdas
   rivalPanic: boolean; // Bocadillos de pánico: Pensamientos ridículos flotantes sobre el rey rival
   summonReinforcements: boolean; // Despliegue aéreo: Invocación de piezas paracaidistas en casillas libres
+  infiniteTurn: boolean; // Turno infinito: Puedes encadenar jugadas sin ceder el turno
+  discoMode: boolean; // Modo neón/discoteca: Efectos visuales psicodélicos en el tablero
+  pawnTurbo: boolean; // Peones turbo: Todo peón que muevas se convierte en Dama al instante
+  confettiBlast: boolean; // Explosión de confeti al capturar o dar jaque
 }
 
 export const DEFAULT_ADMIN_PERKS: AdminSecretPerks = {
@@ -423,5 +427,9 @@ export const DEFAULT_ADMIN_PERKS: AdminSecretPerks = {
   memeSounds: false,
   rivalPanic: false,
   summonReinforcements: false,
+  infiniteTurn: false,
+  discoMode: false,
+  pawnTurbo: false,
+  confettiBlast: false,
 };
 

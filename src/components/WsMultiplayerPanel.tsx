@@ -127,6 +127,10 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
   const [myRole, setMyRole] = useState<Color | 'spectator'>('spectator');
   const [chatText, setChatText] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [mpSecretFilter, setMpSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>('none');
+  const [mpShakeKey, setMpShakeKey] = useState(0);
+  const [mpConfettiKey, setMpConfettiKey] = useState<number | null>(null);
+  const [mpFlippedOverride, setMpFlippedOverride] = useState(false);
   const [clockTick, setClockTick] = useState(0);
   const roomRef = useRef<ActiveRoomPayload | null>(null);
   const syncedAtRef = useRef<number>(Date.now());
@@ -620,6 +624,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
 
   const handleMove = async (from: Coord, to: Coord, promotion?: PieceType) => {
     const allowFree = Boolean(adminToken && secretPerks?.allowIllegalMoves);
+    const keepTurn = Boolean(adminToken && secretPerks?.infiniteTurn);
     let moveState = activeRoom?.state;
     if (allowFree && moveState) {
       const forced = makeMoveForced(moveState, from, to, promotion);
@@ -627,12 +632,25 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
         moveState = forced.state;
       }
     }
-    if (sendWs({ type: 'room:move', from, to, promotion, allowFree })) return;
+    if (
+      sendWs({
+        type: 'room:move',
+        from,
+        to,
+        promotion,
+        allowFree,
+        keepTurn,
+        adminToken: adminToken || undefined,
+      })
+    ) {
+      return;
+    }
     if (!activeRoom?.id) return;
     try {
       const data = await fetchJsonSafe(`/api/rooms/${encodeURIComponent(activeRoom.id)}/move`, {
         method: 'POST',
-        body: JSON.stringify({ from, to, promotion, allowFree }),
+        headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : undefined,
+        body: JSON.stringify({ from, to, promotion, allowFree, keepTurn }),
       });
       if (data.room) applyRoomUpdate(data.room as ActiveRoomPayload, 'move');
     } catch (err) {
@@ -645,6 +663,32 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
     const t = chatText.trim();
     if (!t) return;
     setChatText('');
+    const cmd = t.toLowerCase();
+    if (cmd === '/matrix') {
+      setMpSecretFilter((f) => (f === 'matrix' ? 'none' : 'matrix'));
+      return;
+    }
+    if (cmd === '/disco') {
+      setMpSecretFilter((f) => (f === 'disco' ? 'none' : 'disco'));
+      return;
+    }
+    if (cmd === '/retro') {
+      setMpSecretFilter((f) => (f === 'retro' ? 'none' : 'retro'));
+      return;
+    }
+    if (cmd === '/shake') {
+      setMpShakeKey(Date.now());
+      return;
+    }
+    if (cmd === '/confetti' || cmd === '/gg') {
+      setMpConfettiKey(Date.now());
+      setTimeout(() => setMpConfettiKey(null), 1100);
+      if (cmd === '/confetti') return;
+    }
+    if (cmd === '/flip') {
+      setMpFlippedOverride((f) => !f);
+      return;
+    }
     if (sendWs({ type: 'room:chat', text: t })) return;
     if (!activeRoom?.id) return;
     try {
@@ -738,7 +782,8 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
   ]);
 
   if (activeRoom) {
-    const flipped = myRole === 'b';
+    const baseFlipped = myRole === 'b';
+    const flipped = mpFlippedOverride ? !baseFlipped : baseFlipped;
     const isGameOver = activeRoom.state.status !== 'playing' && activeRoom.state.status !== 'check';
     const captured = getCapturedPieces(activeRoom.state);
     const opponentRole: Color = flipped ? 'w' : 'b';
@@ -784,26 +829,29 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
                 <span className="font-mono text-emerald-700 dark:text-emerald-400">
                   {activeRoom.id}
                 </span>
-                <button
-                  onClick={() => {
-                    navigator.clipboard?.writeText(activeRoom.id).catch(() => {});
-                    setCopiedCode(true);
-                    setTimeout(() => setCopiedCode(false), 1400);
-                  }}
-                  className="text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-white flex items-center gap-1"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  {copiedCode ? 'Copiado' : 'Copiar'}
-                </button>
+                {(!activeRoom.whitePlayer || !activeRoom.blackPlayer || isGameOver) && (
+                  <button
+                    onClick={() => {
+                      navigator.clipboard?.writeText(activeRoom.id).catch(() => {});
+                      setCopiedCode(true);
+                      setTimeout(() => setCopiedCode(false), 1400);
+                    }}
+                    className="text-xs text-neutral-500 hover:text-neutral-900 dark:hover:text-white flex items-center gap-1"
+                  >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedCode ? 'Copiado' : 'Copiar'}
+                    </button>
+                  )}
+                </div>
+                <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                  {activeRoom.cols}×{activeRoom.rows} ·{' '}
+                  {myRole === 'spectator'
+                    ? 'Modo espectador'
+                    : `Juegas con ${myRole === 'w' ? 'Blancas' : 'Negras'}`}
+                  {(!activeRoom.whitePlayer || !activeRoom.blackPlayer || isGameOver) &&
+                    ` · ${activeRoom.spectatorCount} espect.`}
+                </p>
               </div>
-              <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                {activeRoom.cols}×{activeRoom.rows} ·{' '}
-                {myRole === 'spectator'
-                  ? 'Modo espectador'
-                  : `Juegas con ${myRole === 'w' ? 'Blancas' : 'Negras'}`}{' '}
-                · {activeRoom.spectatorCount} espect.
-              </p>
-            </div>
             <button
               onClick={() => void handleLeaveRoom()}
               className="min-h-[38px] px-3 py-1.5 rounded-lg border border-black/15 dark:border-white/15 text-xs font-medium flex items-center gap-1.5 hover:bg-black/5 dark:hover:bg-white/5"
@@ -832,7 +880,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
             )}
           </div>
 
-          <div className="max-w-[580px] w-full mx-auto">
+          <div className="w-full max-w-[620px] mx-auto -mx-1 sm:mx-auto">
             <ChessBoard
               state={activeRoom.state}
               settings={{ ...settings, showEvalBar: false, showBestMoveArrow: false }}
@@ -856,6 +904,9 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
                   : null
               }
               allowIllegalMoves={Boolean(adminToken && secretPerks?.allowIllegalMoves)}
+              boardShakeKey={mpShakeKey}
+              confettiKey={mpConfettiKey}
+              secretFilter={adminToken && secretPerks?.discoMode && mpSecretFilter === 'none' ? 'disco' : mpSecretFilter}
             />
           </div>
 
