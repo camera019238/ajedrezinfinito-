@@ -25,6 +25,7 @@ import {
   CLASSIFICATION_META,
   CLASSIFICATION_ORDER,
   formatEval,
+  selectMovesForCommentary,
 } from '../chess/analysis.ts';
 import { ClassificationIconSvg } from './SymbolIcons.tsx';
 import {
@@ -189,14 +190,19 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     const ctrl = new AbortController();
     batchAbortRef.current = ctrl;
 
-    const allMoves = report.moves;
-    const total = allMoves.length;
+    const selectedMoves = selectMovesForCommentary(report.moves);
+    if (selectedMoves.length === 0) {
+      setBatchCommentLoading(false);
+      setBatchProgress(null);
+      return;
+    }
+    const total = selectedMoves.length;
     const CHUNK_SIZE = 8;
     const MAX_CONCURRENCY = 4;
 
     const chunks: ReviewMoveDetail[][] = [];
-    for (let i = 0; i < allMoves.length; i += CHUNK_SIZE) {
-      chunks.push(allMoves.slice(i, i + CHUNK_SIZE));
+    for (let i = 0; i < selectedMoves.length; i += CHUNK_SIZE) {
+      chunks.push(selectedMoves.slice(i, i + CHUNK_SIZE));
     }
 
     if (force) setApiCommentsByPly({});
@@ -687,7 +693,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                     Cargando comentarios
                   </h2>
                   <p className="text-xs text-neutral-600 dark:text-neutral-400">
-                    Generando el análisis breve de todas las jugadas…
+                    Analizando las jugadas más importantes de la partida…
                   </p>
                 </div>
                 <div className="space-y-1.5">
@@ -699,7 +705,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                   </div>
                   <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
                     <span>
-                      {batchProgress?.done ?? 0} / {batchProgress?.total ?? report?.moves.length ?? 0} jugadas
+                      {batchProgress?.done ?? 0} / {batchProgress?.total ?? 0} jugadas clave
                     </span>
                     <span>{Math.round(batchPct * 100)}%</span>
                   </div>
@@ -1072,14 +1078,34 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                             {formatEval(activeDetail.evalAfter, activeDetail.mateAfter)}
                           </span>
                         </div>
-                        <ApiCommentaryCard
-                          commentary={apiCommentsByPly[activeDetail.ply]?.data ?? null}
-                          loading={apiCommentLoading || (batchCommentLoading && !apiCommentsByPly[activeDetail.ply])}
-                          error={apiCommentError}
-                          fromKv={Boolean(apiCommentsByPly[activeDetail.ply]?.fromKv)}
-                          onRetry={() => void handleRequestMoveCommentary(true)}
-                          compact
-                        />
+                        {apiCommentsByPly[activeDetail.ply] || apiCommentLoading || (batchCommentLoading && !apiCommentsByPly[activeDetail.ply]) || apiCommentError ? (
+                          <ApiCommentaryCard
+                            commentary={apiCommentsByPly[activeDetail.ply]?.data ?? null}
+                            loading={apiCommentLoading || (batchCommentLoading && !apiCommentsByPly[activeDetail.ply])}
+                            error={apiCommentError}
+                            fromKv={Boolean(apiCommentsByPly[activeDetail.ply]?.fromKv)}
+                            onRetry={() => void handleRequestMoveCommentary(true)}
+                            compact
+                          />
+                        ) : activeDetail.classification === 'libro' ? (
+                          <div className="rounded-lg border border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                            <BookOpen className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                            <span>
+                              Jugada de libro{activeDetail.ply <= 6 ? ' (apertura)' : ''}. Sin comentario automático para enfocarse en los momentos clave.
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="rounded-lg border border-black/10 dark:border-white/10 bg-black/[0.02] dark:bg-white/[0.03] px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-400">
+                            <span>Jugada tranquila, no seleccionada por la IA.</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleRequestMoveCommentary(false)}
+                              className="shrink-0 px-2 py-0.5 rounded border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 text-[10px] font-medium transition-colors whitespace-nowrap"
+                            >
+                              Comentar jugada
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div className="md:col-span-5 lg:col-span-1 space-y-1.5 lg:space-y-2 min-w-0 lg:pt-3 lg:border-t lg:border-black/8 lg:dark:border-white/8">
@@ -1103,7 +1129,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                             className="min-h-[28px] px-2.5 rounded-md border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 disabled:opacity-60 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition-colors"
                           >
                             <MessageSquareText className="w-3 h-3" />
-                            {batchCommentLoading ? 'Generando...' : 'Regenerar todos'}
+                            {batchCommentLoading ? 'Generando...' : 'Regenerar clave'}
                           </button>
                           <button
                             onClick={handleOpenInAnalysis}
@@ -1410,6 +1436,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                                     <ClassificationIconSvg classification={wDet.classification} className="w-3 h-3" />
                                   </span>
                                 )}
+                                {apiCommentsByPly[row.wIdx + 1] && (
+                                  <span
+                                    className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 ml-1 align-middle"
+                                    title="Comentario de IA"
+                                  />
+                                )}
                               </button>
                             )}
                             {row.b && (
@@ -1434,6 +1466,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                                   >
                                     <ClassificationIconSvg classification={bDet.classification} className="w-3 h-3" />
                                   </span>
+                                )}
+                                {apiCommentsByPly[row.bIdx + 1] && (
+                                  <span
+                                    className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 ml-1 align-middle"
+                                    title="Comentario de IA"
+                                  />
                                 )}
                               </button>
                             )}

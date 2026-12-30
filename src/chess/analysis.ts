@@ -1144,6 +1144,7 @@ export function reviewSingleMoveDetailed(
     (evalBefore <= -80 && evalAfter >= 80);
 
   const bookCheck = isOpeningBookMove(sanHistoryBefore, san, sim.rows, sim.cols);
+  const isBook = !isCheckmate && (bookCheck.inBook || ply <= 6);
   const sideEvalBefore = turn === 'w' ? evalBefore : -evalBefore;
 
   // Gap to second-best move (used to make 'excelente' (!) and 'brillante' (!!) rare and meaningful)
@@ -1158,7 +1159,7 @@ export function reviewSingleMoveDetailed(
   // Real sacrifice check: after our move, an enemy piece of lower value can capture the piece we moved!
   const isRealSacrifice =
     !isCheckmate &&
-    !bookCheck.inBook &&
+    !isBook &&
     movedValue >= 320 &&
     capturedValue < movedValue - 120 &&
     legalAfter.some((om) => {
@@ -1171,7 +1172,7 @@ export function reviewSingleMoveDetailed(
     legalCount,
     missedMate,
     allowedMate,
-    isBook: bookCheck.inBook,
+    isBook,
     isRealSacrifice,
     evalBeforeSide: sideEvalBefore,
     evalAfterSide: sideEvalAfter,
@@ -1180,7 +1181,7 @@ export function reviewSingleMoveDetailed(
   });
 
   const accuracy =
-    bookCheck.inBook || legalCount === 1
+    isBook || legalCount === 1
       ? 100
       : isCheckmate || isBest
         ? 100
@@ -1357,14 +1358,15 @@ export function buildGameReviewReport(
     })
     .filter(
       ({ m }) =>
-        m.isCheckmate ||
-        m.missedMate ||
-        m.allowedMate ||
-        m.leadFlipped ||
-        m.classification === 'brillante' ||
-        m.classification === 'grave' ||
-        m.classification === 'error' ||
-        Math.abs(m.swing) >= 140,
+        m.classification !== 'libro' &&
+        (m.isCheckmate ||
+          m.missedMate ||
+          m.allowedMate ||
+          m.leadFlipped ||
+          m.classification === 'brillante' ||
+          m.classification === 'grave' ||
+          m.classification === 'error' ||
+          Math.abs(m.swing) >= 140),
     )
     .sort((a, b) => b.score - a.score)
     .slice(0, 6)
@@ -1419,6 +1421,39 @@ export function buildGameReviewReport(
     openingEco: opening.eco,
     completed,
   };
+}
+
+export function selectMovesForCommentary(moves: ReviewMoveDetail[]): ReviewMoveDetail[] {
+  const candidates = moves.filter((m) => m.classification !== 'libro');
+  if (candidates.length === 0) return [];
+
+  const targetCount =
+    candidates.length <= 6
+      ? candidates.length
+      : Math.min(10, Math.max(5, Math.ceil(candidates.length * 0.28)));
+
+  const scored = candidates.map((m) => {
+    let score = Math.abs(m.swing);
+    if (m.isCheckmate) score += 4000;
+    if (m.allowedMate || m.missedMate) score += 3000;
+    if (m.classification === 'brillante') score += 900;
+    if (m.classification === 'grave') score += 850;
+    if (m.leadFlipped) score += 650;
+    if (m.classification === 'error') score += 500;
+    if (m.classification === 'excelente') score += 320;
+    if (m.classification === 'imprecision') score += 220;
+    if (m.isPromotion) score += 160;
+    if (m.isCheck) score += 90;
+    if (m.isCastling) score += 60;
+    if (m.classification === 'unica') score += 110;
+    return { m, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored
+    .slice(0, targetCount)
+    .sort((a, b) => a.m.ply - b.m.ply)
+    .map(({ m }) => m);
 }
 
 export function reviewSingleMoveStep(
