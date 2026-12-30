@@ -62,6 +62,112 @@ export class CommentaryError extends Error {
 
 export const COMMENTARY_MODEL = 'gemini-3.5-flash-lite';
 
+interface CommentaryModelSpec {
+  model: string;
+  thinkingLevel: 'minimal' | 'low';
+}
+
+const COMMENTARY_MODEL_CHAIN: readonly CommentaryModelSpec[] = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+  { model: 'gemini-helium', thinkingLevel: 'minimal' },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
+];
+
+function shouldFallbackToNextModel(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const upper = msg.toUpperCase();
+  // Never switch models for an invalid/unauthorized API key
+  if (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('UNAUTHENTICATED')
+  ) {
+    return false;
+  }
+  const status =
+    err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : 0;
+  if (status === 401 || status === 403) return false;
+  if (
+    status === 404 ||
+    status === 429 ||
+    status === 408 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    upper.includes('503') ||
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('OVERLOADED') ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('NOT_FOUND') ||
+    upper.includes('DEADLINE_EXCEEDED') ||
+    upper.includes('INTERNAL') ||
+    upper.includes('TIMEOUT') ||
+    upper.includes('FETCH FAILED') ||
+    upper.includes('NETWORK')
+  ) {
+    return true;
+  }
+  // Default to falling back on other transient/unknown upstream errors
+  return status !== 400;
+}
+
+async function runJsonInteractionWithFallback<T>(
+  ai: GoogleGenAI,
+  params: {
+    input: string;
+    systemInstruction: string;
+    schema: Record<string, unknown>;
+    emptyMessage: string;
+    invalidJsonMessage: string;
+  },
+): Promise<{ parsed: T; modelUsed: string }> {
+  let lastError: unknown = null;
+
+  for (let i = 0; i < COMMENTARY_MODEL_CHAIN.length; i++) {
+    const spec = COMMENTARY_MODEL_CHAIN[i];
+    const hasNext = i < COMMENTARY_MODEL_CHAIN.length - 1;
+    try {
+      const interaction = await ai.interactions.create({
+        model: spec.model,
+        input: params.input,
+        system_instruction: params.systemInstruction,
+        generation_config: { thinking_level: spec.thinkingLevel },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: params.schema,
+        },
+      });
+      const rawText = (interaction.output_text ?? '').trim();
+      if (!rawText) {
+        if (hasNext) continue;
+        throw new CommentaryError(params.emptyMessage, 502, 'EMPTY_RESPONSE');
+      }
+      try {
+        const parsed = JSON.parse(rawText) as T;
+        return { parsed, modelUsed: spec.model };
+      } catch {
+        if (hasNext) continue;
+        throw new CommentaryError(params.invalidJsonMessage, 502, 'INVALID_JSON');
+      }
+    } catch (err) {
+      if (err instanceof CommentaryError) throw err;
+      lastError = err;
+      if (hasNext && shouldFallbackToNextModel(err)) {
+        await new Promise((r) => setTimeout(r, 150 * (i + 1)));
+        continue;
+      }
+      throw mapUpstreamError(err);
+    }
+  }
+
+  throw mapUpstreamError(lastError);
+}
+
 function sanitizeString(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
   return value.replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, maxLen);
@@ -209,47 +315,25 @@ export async function generateChessCommentary(
     '- tone: "positive", "warning", "critical" o "neutral".',
   ].join('\n');
 
-  let rawText = '';
-  try {
-    const interaction = await ai.interactions.create({
-      model: COMMENTARY_MODEL,
-      input: buildUserPrompt(input),
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: 'minimal' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            headline: { type: 'string' },
-            comment: { type: 'string' },
-            plan: { type: 'string' },
-            tone: {
-              type: 'string',
-              enum: ['positive', 'warning', 'neutral', 'critical'],
-            },
-          },
-          required: ['headline', 'comment', 'plan', 'tone'],
+  const { parsed, modelUsed } = await runJsonInteractionWithFallback<Partial<ChessCommentaryResult>>(ai, {
+    input: buildUserPrompt(input),
+    systemInstruction,
+    schema: {
+      type: 'object',
+      properties: {
+        headline: { type: 'string' },
+        comment: { type: 'string' },
+        plan: { type: 'string' },
+        tone: {
+          type: 'string',
+          enum: ['positive', 'warning', 'neutral', 'critical'],
         },
       },
-    });
-    rawText = (interaction.output_text ?? '').trim();
-  } catch (err) {
-    throw mapUpstreamError(err);
-  }
-
-  if (!rawText) {
-    throw new CommentaryError('La API no devolvió ningún comentario.', 502, 'EMPTY_RESPONSE');
-  }
-
-  let parsed: Partial<ChessCommentaryResult>;
-  try {
-    parsed = JSON.parse(rawText) as Partial<ChessCommentaryResult>;
-  } catch {
-    throw new CommentaryError('La respuesta del servicio no tuvo un formato válido.', 502, 'INVALID_JSON');
-  }
+      required: ['headline', 'comment', 'plan', 'tone'],
+    },
+    emptyMessage: 'La API no devolvió ningún comentario.',
+    invalidJsonMessage: 'La respuesta del servicio no tuvo un formato válido.',
+  });
 
   const allowedTones = new Set(['positive', 'warning', 'neutral', 'critical']);
   const tone =
@@ -265,7 +349,7 @@ export async function generateChessCommentary(
   };
 
   return {
-    model: COMMENTARY_MODEL,
+    model: modelUsed,
     source: 'gemini-api',
     commentary,
   };
@@ -331,6 +415,7 @@ export async function generateBatchChessCommentary(
 
   const allowedTones = new Set(['positive', 'warning', 'neutral', 'critical']);
   const byPly: Record<number, ChessCommentaryResult> = {};
+  const modelsUsed = new Set<string>();
 
   const runChunk = async (chunk: BatchMoveCommentaryInput[]) => {
     const compactPayload = chunk.map((m) => ({
@@ -343,57 +428,38 @@ export async function generateBatchChessCommentary(
       fen: compactFenBoardAndTurn(m.fen),
     }));
 
-    let rawText = '';
-    try {
-      const interaction = await ai.interactions.create({
-        model: COMMENTARY_MODEL,
-        input: JSON.stringify(compactPayload),
-        system_instruction: systemInstruction,
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              items: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    ply: { type: 'integer' },
-                    headline: { type: 'string' },
-                    comment: { type: 'string' },
-                    plan: { type: 'string' },
-                    tone: {
-                      type: 'string',
-                      enum: ['positive', 'warning', 'neutral', 'critical'],
-                    },
-                  },
-                  required: ['ply', 'headline', 'comment', 'plan', 'tone'],
+    const { parsed, modelUsed } = await runJsonInteractionWithFallback<{
+      items?: Array<Partial<ChessCommentaryResult> & { ply?: unknown }>;
+    }>(ai, {
+      input: JSON.stringify(compactPayload),
+      systemInstruction,
+      schema: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                ply: { type: 'integer' },
+                headline: { type: 'string' },
+                comment: { type: 'string' },
+                plan: { type: 'string' },
+                tone: {
+                  type: 'string',
+                  enum: ['positive', 'warning', 'neutral', 'critical'],
                 },
               },
+              required: ['ply', 'headline', 'comment', 'plan', 'tone'],
             },
-            required: ['items'],
           },
         },
-      });
-      rawText = (interaction.output_text ?? '').trim();
-    } catch (err) {
-      throw mapUpstreamError(err);
-    }
-
-    if (!rawText) {
-      throw new CommentaryError('La API no devolvió comentarios para el lote.', 502, 'EMPTY_RESPONSE');
-    }
-
-    let parsed: { items?: Array<Partial<ChessCommentaryResult> & { ply?: unknown }> };
-    try {
-      parsed = JSON.parse(rawText) as { items?: Array<Partial<ChessCommentaryResult> & { ply?: unknown }> };
-    } catch {
-      throw new CommentaryError('La respuesta del lote no tuvo un formato válido.', 502, 'INVALID_JSON');
-    }
+        required: ['items'],
+      },
+      emptyMessage: 'La API no devolvió comentarios para el lote.',
+      invalidJsonMessage: 'La respuesta del lote no tuvo un formato válido.',
+    });
+    modelsUsed.add(modelUsed);
 
     for (const item of parsed.items ?? []) {
       const ply = Number(item.ply);
@@ -421,8 +487,10 @@ export async function generateBatchChessCommentary(
   });
   await Promise.all(workers);
 
+  const modelSummary = modelsUsed.size > 0 ? Array.from(modelsUsed).join(',') : COMMENTARY_MODEL;
+
   return {
-    model: COMMENTARY_MODEL,
+    model: modelSummary,
     source: 'gemini-api',
     byPly,
   };
