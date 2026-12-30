@@ -8,6 +8,7 @@ import {
   Download,
   Flag,
   FlipVertical2,
+  Loader2,
   Lock,
   MessageSquareText,
   Microscope,
@@ -19,7 +20,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CLASSIFICATION_META,
   CLASSIFICATION_ORDER,
@@ -132,8 +133,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     Record<number, { data: ApiCommentaryData; fromKv: boolean }>
   >({});
   const [apiCommentLoading, setApiCommentLoading] = useState(false);
+  const [batchCommentLoading, setBatchCommentLoading] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  const [batchOverlayDismissed, setBatchOverlayDismissed] = useState(false);
   const [apiCommentError, setApiCommentError] = useState<string | null>(null);
   const commentAbortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
   const chartSvgRef = useRef<SVGSVGElement | null>(null);
   const activeMoveRef = useRef<HTMLButtonElement | null>(null);
   const scrubbingRef = useRef(false);
@@ -142,12 +147,16 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
   useEffect(() => {
     setPreviewBest(false);
+    commentAbortRef.current?.abort();
+    commentAbortRef.current = null;
+    setApiCommentLoading(false);
     setApiCommentError(null);
   }, [viewPly]);
 
   useEffect(() => {
     return () => {
       commentAbortRef.current?.abort();
+      batchAbortRef.current?.abort();
     };
   }, []);
 
@@ -172,13 +181,139 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     return report.moves[viewPly - 1] ?? null;
   }, [report, viewPly]);
 
+  const batchReportRef = useRef<GameReviewReport | null>(null);
+
+  const handleRequestAllCommentary = useCallback(async (force = false) => {
+    if (!report || report.moves.length === 0) return;
+    batchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    batchAbortRef.current = ctrl;
+
+    const allMoves = report.moves;
+    const total = allMoves.length;
+    const CHUNK_SIZE = 8;
+    const MAX_CONCURRENCY = 4;
+
+    const chunks: ReviewMoveDetail[][] = [];
+    for (let i = 0; i < allMoves.length; i += CHUNK_SIZE) {
+      chunks.push(allMoves.slice(i, i + CHUNK_SIZE));
+    }
+
+    if (force) setApiCommentsByPly({});
+    setBatchCommentLoading(true);
+    setBatchOverlayDismissed(false);
+    setBatchProgress({ done: 0, total });
+    setApiCommentError(null);
+
+    let doneCount = 0;
+    let firstError: string | null = null;
+    let cursor = 0;
+
+    const fetchChunk = async (chunk: ReviewMoveDetail[]) => {
+      const res = await fetch(apiUrl('/api/analyze/commentary/batch'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          force,
+          moves: chunk.map((m) => ({
+            ply: m.ply,
+            fen: m.fenAfter,
+            rows: liveState.rows,
+            cols: liveState.cols,
+            playedMoveSan: m.san,
+            bestMoveSan: m.bestMoveSan ?? undefined,
+            classification: CLASSIFICATION_META[m.classification].label,
+            phase: PHASE_LABELS[m.phase],
+            accuracy: m.accuracy,
+            evalBefore: m.evalBefore,
+            evalAfter: m.evalAfter,
+            mate: m.mateAfter,
+            pvSan: m.bestPvSan,
+            mode: 'move',
+          })),
+        }),
+        signal: ctrl.signal,
+      });
+      if (!isJsonResponse(res)) {
+        throw new Error('El servidor no devolvió una respuesta válida.');
+      }
+      const data = (await res.json()) as {
+        items?: Array<{ ply: number; commentary: ApiCommentaryData; cached?: boolean }>;
+        storage?: string;
+        error?: string;
+      };
+      if (!res.ok || !Array.isArray(data.items)) {
+        throw new Error(data.error || 'No se pudieron generar los comentarios.');
+      }
+      if (ctrl.signal.aborted) return;
+      setApiCommentsByPly((prev) => {
+        const next = { ...prev };
+        for (const item of data.items!) {
+          if (item && item.commentary && Number.isFinite(item.ply)) {
+            next[item.ply] = {
+              data: item.commentary,
+              fromKv: Boolean(item.cached || data.storage === 'kv'),
+            };
+          }
+        }
+        return next;
+      });
+      doneCount = Math.min(total, doneCount + chunk.length);
+      setBatchProgress({ done: doneCount, total });
+    };
+
+    try {
+      const workerCount = Math.min(MAX_CONCURRENCY, chunks.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (cursor < chunks.length && !ctrl.signal.aborted) {
+          const idx = cursor++;
+          try {
+            await fetchChunk(chunks[idx]);
+          } catch (err) {
+            if ((err as { name?: string })?.name === 'AbortError') return;
+            if (!firstError) {
+              firstError =
+                err instanceof Error ? err.message : 'No se pudo conectar con la API.';
+            }
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (ctrl.signal.aborted) return;
+      if (firstError) {
+        setApiCommentError(firstError);
+      } else {
+        setBatchProgress({ done: total, total });
+      }
+    } finally {
+      if (batchAbortRef.current === ctrl) {
+        setBatchCommentLoading(false);
+      }
+    }
+  }, [report, liveState.rows, liveState.cols]);
+
+  // Reset and automatically generate ALL concise move comments at once whenever a new report arrives
   useEffect(() => {
+    if (batchReportRef.current === report) return;
+    batchReportRef.current = report;
+    batchAbortRef.current?.abort();
     setApiCommentsByPly({});
     setApiCommentError(null);
-  }, [report]);
+    setBatchProgress(null);
+    setBatchOverlayDismissed(false);
+    if (report && report.moves.length > 0) {
+      void handleRequestAllCommentary(false);
+    }
+  }, [report, handleRequestAllCommentary]);
 
-  const handleRequestMoveCommentary = async (force = false) => {
+  const apiCommentsRef = useRef(apiCommentsByPly);
+  useEffect(() => {
+    apiCommentsRef.current = apiCommentsByPly;
+  }, [apiCommentsByPly]);
+
+  const handleRequestMoveCommentary = useCallback(async (force = false) => {
     if (!activeDetail) return;
+    if (!force && apiCommentsRef.current[activeDetail.ply]) return;
     commentAbortRef.current?.abort();
     const ctrl = new AbortController();
     commentAbortRef.current = ctrl;
@@ -233,7 +368,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     } finally {
       if (commentAbortRef.current === ctrl) setApiCommentLoading(false);
     }
-  };
+  }, [activeDetail, liveState.rows, liveState.cols]);
 
   const displayedState = useMemo(() => {
     if (previewBest && activeDetail?.bestMove) {
@@ -397,11 +532,17 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     }
     const pgn = exportAnnotatedPgn(
       liveState,
-      report.moves.map((m) => ({
-        evalText: formatEval(m.evalAfter, m.mateAfter),
-        symbol: m.classification === 'libro' ? '' : CLASSIFICATION_META[m.classification].symbol,
-        comment: `${CLASSIFICATION_META[m.classification].label}. ${m.explanation}`,
-      })),
+      report.moves.map((m) => {
+        const ai = apiCommentsByPly[m.ply]?.data;
+        const label = CLASSIFICATION_META[m.classification].label;
+        return {
+          evalText: formatEval(m.evalAfter, m.mateAfter),
+          symbol: m.classification === 'libro' ? '' : CLASSIFICATION_META[m.classification].symbol,
+          comment: ai
+            ? `${label}. ${ai.headline}: ${ai.comment}${ai.plan ? ` Plan: ${ai.plan}` : ''}`
+            : label,
+        };
+      }),
       {
         whiteAccuracy: report.whiteAccuracy,
         blackAccuracy: report.blackAccuracy,
@@ -515,8 +656,90 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       report.counts.b.imprecision
     : 0;
 
+  const showFullLoadingOverlay =
+    !batchOverlayDismissed &&
+    Boolean(report && report.moves.length > 0) &&
+    (batchCommentLoading || Boolean(apiCommentError && batchProgress && batchProgress.done < batchProgress.total));
+
+  const batchPct =
+    batchProgress && batchProgress.total > 0
+      ? Math.max(0, Math.min(1, batchProgress.done / batchProgress.total))
+      : 0;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-1.5 overflow-hidden relative">
+      {/* Full-Screen Commentary Loading Overlay */}
+      {showFullLoadingOverlay && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#f4f2ee]/92 dark:bg-[#0f1114]/92 backdrop-blur-md p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Cargando comentarios de la partida"
+        >
+          <div className="w-full max-w-sm rounded-2xl border border-black/10 dark:border-white/10 bg-white dark:bg-[#181b20] shadow-xl p-6 text-center space-y-4">
+            {batchCommentLoading ? (
+              <>
+                <div className="mx-auto w-11 h-11 rounded-full bg-emerald-600/12 dark:bg-emerald-500/15 flex items-center justify-center">
+                  <Loader2 className="w-5 h-5 animate-spin text-emerald-700 dark:text-emerald-400" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="font-display text-lg font-semibold text-neutral-900 dark:text-white">
+                    Cargando comentarios
+                  </h2>
+                  <p className="text-xs text-neutral-600 dark:text-neutral-400">
+                    Generando el análisis breve de todas las jugadas…
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  <div className="h-2 w-full rounded-full bg-black/8 dark:bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full w-full bg-emerald-600 origin-left transition-transform duration-200 ease-out"
+                      style={{ transform: `scaleX(${Math.max(0.06, batchPct)})` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
+                    <span>
+                      {batchProgress?.done ?? 0} / {batchProgress?.total ?? report?.moves.length ?? 0} jugadas
+                    </span>
+                    <span>{Math.round(batchPct * 100)}%</span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="mx-auto w-11 h-11 rounded-full bg-red-500/12 flex items-center justify-center">
+                  <AlertTriangle className="w-5 h-5 text-red-600 dark:text-red-400" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="font-display text-lg font-semibold text-neutral-900 dark:text-white">
+                    No se completaron todos
+                  </h2>
+                  <p className="text-xs text-neutral-600 dark:text-neutral-400 leading-relaxed">
+                    {apiCommentError}
+                  </p>
+                </div>
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void handleRequestAllCommentary(false)}
+                    className="min-h-[36px] px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium"
+                  >
+                    Reintentar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBatchOverlayDismissed(true)}
+                    className="min-h-[36px] px-4 rounded-lg border border-black/15 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-medium"
+                  >
+                    Entrar igualmente
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Compact 1-Line Review Toolbar */}
       <div className="shrink-0 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs min-w-0">
@@ -849,18 +1072,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                             {formatEval(activeDetail.evalAfter, activeDetail.mateAfter)}
                           </span>
                         </div>
-                        <p className="text-xs leading-relaxed text-neutral-800 dark:text-neutral-200">
-                          {activeDetail.explanation}
-                        </p>
-                        {activeDetail.tip && (
-                          <p className="text-[11px] text-neutral-600 dark:text-neutral-400">
-                            <strong className="text-neutral-800 dark:text-neutral-200">Sugerencia: </strong>
-                            {activeDetail.tip}
-                          </p>
-                        )}
                         <ApiCommentaryCard
                           commentary={apiCommentsByPly[activeDetail.ply]?.data ?? null}
-                          loading={apiCommentLoading}
+                          loading={apiCommentLoading || (batchCommentLoading && !apiCommentsByPly[activeDetail.ply])}
                           error={apiCommentError}
                           fromKv={Boolean(apiCommentsByPly[activeDetail.ply]?.fromKv)}
                           onRetry={() => void handleRequestMoveCommentary(true)}
@@ -884,12 +1098,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                           )}
                           <button
                             type="button"
-                            onClick={() => void handleRequestMoveCommentary(Boolean(apiCommentsByPly[activeDetail.ply]))}
-                            disabled={apiCommentLoading}
+                            onClick={() => void handleRequestAllCommentary(true)}
+                            disabled={batchCommentLoading || apiCommentLoading}
                             className="min-h-[28px] px-2.5 rounded-md border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 disabled:opacity-60 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition-colors"
                           >
                             <MessageSquareText className="w-3 h-3" />
-                            {apiCommentsByPly[activeDetail.ply] ? 'Regenerar comentario' : 'Comentario API'}
+                            {batchCommentLoading ? 'Generando...' : 'Regenerar todos'}
                           </button>
                           <button
                             onClick={handleOpenInAnalysis}

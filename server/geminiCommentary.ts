@@ -60,7 +60,7 @@ export class CommentaryError extends Error {
   }
 }
 
-const COMMENTARY_MODEL = 'gemini-helium';
+export const COMMENTARY_MODEL = 'gemini-3.5-flash-lite';
 
 function sanitizeString(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
@@ -199,15 +199,14 @@ export async function generateChessCommentary(
   });
 
   const systemInstruction = [
-    'Eres un entrenador de ajedrez en español para la app Ajedrez Infinito.',
-    'Tu tarea es dar comentarios claros, directos, instructivos y precisos sobre la posición o jugada proporcionada.',
-    'No inventes jugadas que contradigan el FEN ni la evaluación del motor.',
+    'Eres un entrenador de ajedrez en español para Ajedrez Infinito.',
+    'Da comentarios MUY breves, claros y directos sin inventar jugadas.',
     'Si el tablero no es 8x8, ten en cuenta sus dimensiones.',
-    'Responde siempre sin emojis y con lenguaje natural, breve y útil:',
-    '- headline: título muy breve (3 a 6 palabras).',
-    '- comment: explicación clara de 2 a 3 frases sobre lo que está pasando en el tablero o por qué la jugada funciona o falla.',
-    '- plan: 1 sola frase concreta con la idea o plan recomendado.',
-    '- tone: "positive" si la jugada/posición es favorable o brillante, "warning" si hay imprecisión o riesgo, "critical" si hay error grave o táctica decisiva, o "neutral" si está igualada.',
+    'Sin emojis y estrictamente conciso:',
+    '- headline: título corto (2 a 4 palabras).',
+    '- comment: 1 sola frase breve (máximo 18 palabras) sobre la jugada o posición.',
+    '- plan: 1 idea muy corta (máximo 12 palabras) con el siguiente paso.',
+    '- tone: "positive", "warning", "critical" o "neutral".',
   ].join('\n');
 
   let rawText = '';
@@ -259,9 +258,9 @@ export async function generateChessCommentary(
       : 'neutral';
 
   const commentary: ChessCommentaryResult = {
-    headline: sanitizeString(parsed.headline, 90) || 'Análisis de la posición',
-    comment: sanitizeString(parsed.comment, 520) || 'Revisa las líneas recomendadas por el motor.',
-    plan: sanitizeString(parsed.plan, 240) || 'Prioriza la actividad de tus piezas y la seguridad del rey.',
+    headline: sanitizeString(parsed.headline, 64) || 'Análisis breve',
+    comment: sanitizeString(parsed.comment, 220) || 'Revisa la mejor línea del motor.',
+    plan: sanitizeString(parsed.plan, 130) || 'Mejora la actividad de tus piezas.',
     tone,
   };
 
@@ -269,5 +268,162 @@ export async function generateChessCommentary(
     model: COMMENTARY_MODEL,
     source: 'gemini-api',
     commentary,
+  };
+}
+
+export interface BatchMoveCommentaryInput extends ChessCommentaryRequest {
+  ply: number;
+}
+
+const BATCH_CHUNK_SIZE = 8;
+const BATCH_MAX_CONCURRENCY = 5;
+
+function compactEvalShort(evalCp?: number | null, mate?: number | null): string {
+  if (typeof mate === 'number' && Number.isFinite(mate) && mate !== 0) {
+    return mate > 0 ? `+M${mate}` : `-M${Math.abs(mate)}`;
+  }
+  if (typeof evalCp !== 'number' || !Number.isFinite(evalCp)) return '?';
+  const pawns = (evalCp / 100).toFixed(1);
+  return evalCp > 0 ? `+${pawns}` : pawns;
+}
+
+function compactFenBoardAndTurn(fen: string): string {
+  const parts = sanitizeString(fen, 160).split(/\s+/);
+  return parts.length >= 2 ? `${parts[0]} ${parts[1]}` : parts[0] || '';
+}
+
+export async function generateBatchChessCommentary(
+  apiKeyRaw: string | undefined,
+  inputs: BatchMoveCommentaryInput[],
+): Promise<{ model: string; source: 'gemini-api'; byPly: Record<number, ChessCommentaryResult> }> {
+  const apiKey = (apiKeyRaw || '').trim();
+  if (isPlaceholderKey(apiKey)) {
+    throw new CommentaryError(
+      'Falta configurar la clave de API del servidor (GEMINI_API_KEY) en Settings > Secrets para generar comentarios.',
+      503,
+      'MISSING_API_KEY',
+    );
+  }
+
+  if (!Array.isArray(inputs) || inputs.length === 0) {
+    return { model: COMMENTARY_MODEL, source: 'gemini-api', byPly: {} };
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const systemInstruction = [
+    'Entrenador de ajedrez en español (Ajedrez Infinito).',
+    'Devuelve 1 comentario MUY breve por cada jugada manteniendo exactamente "ply".',
+    'Respeta la evaluación y mejor jugada del motor. Sin emojis.',
+    '- headline: 2-4 palabras.',
+    '- comment: 1 frase (máx 15 palabras).',
+    '- plan: 1 idea (máx 9 palabras).',
+    '- tone: "positive"|"warning"|"critical"|"neutral".',
+  ].join('\n');
+
+  const chunks: BatchMoveCommentaryInput[][] = [];
+  for (let i = 0; i < inputs.length; i += BATCH_CHUNK_SIZE) {
+    chunks.push(inputs.slice(i, i + BATCH_CHUNK_SIZE));
+  }
+
+  const allowedTones = new Set(['positive', 'warning', 'neutral', 'critical']);
+  const byPly: Record<number, ChessCommentaryResult> = {};
+
+  const runChunk = async (chunk: BatchMoveCommentaryInput[]) => {
+    const compactPayload = chunk.map((m) => ({
+      ply: m.ply,
+      san: sanitizeString(m.playedMoveSan || m.lastMoveSan || '', 18),
+      c: sanitizeString(m.classification || '', 20),
+      e: `${compactEvalShort(m.evalBefore, null)}->${compactEvalShort(m.evalAfter ?? m.evalCp ?? null, m.mate ?? null)}`,
+      best: sanitizeString(m.bestMoveSan || '', 18),
+      pv: Array.isArray(m.pvSan) ? m.pvSan.slice(0, 3).map((s) => sanitizeString(s, 12)).join(' ') : '',
+      fen: compactFenBoardAndTurn(m.fen),
+    }));
+
+    let rawText = '';
+    try {
+      const interaction = await ai.interactions.create({
+        model: COMMENTARY_MODEL,
+        input: JSON.stringify(compactPayload),
+        system_instruction: systemInstruction,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    ply: { type: 'integer' },
+                    headline: { type: 'string' },
+                    comment: { type: 'string' },
+                    plan: { type: 'string' },
+                    tone: {
+                      type: 'string',
+                      enum: ['positive', 'warning', 'neutral', 'critical'],
+                    },
+                  },
+                  required: ['ply', 'headline', 'comment', 'plan', 'tone'],
+                },
+              },
+            },
+            required: ['items'],
+          },
+        },
+      });
+      rawText = (interaction.output_text ?? '').trim();
+    } catch (err) {
+      throw mapUpstreamError(err);
+    }
+
+    if (!rawText) {
+      throw new CommentaryError('La API no devolvió comentarios para el lote.', 502, 'EMPTY_RESPONSE');
+    }
+
+    let parsed: { items?: Array<Partial<ChessCommentaryResult> & { ply?: unknown }> };
+    try {
+      parsed = JSON.parse(rawText) as { items?: Array<Partial<ChessCommentaryResult> & { ply?: unknown }> };
+    } catch {
+      throw new CommentaryError('La respuesta del lote no tuvo un formato válido.', 502, 'INVALID_JSON');
+    }
+
+    for (const item of parsed.items ?? []) {
+      const ply = Number(item.ply);
+      if (!Number.isFinite(ply)) continue;
+      const tone =
+        typeof item.tone === 'string' && allowedTones.has(item.tone)
+          ? (item.tone as ChessCommentaryResult['tone'])
+          : 'neutral';
+      byPly[ply] = {
+        headline: sanitizeString(item.headline, 64) || 'Análisis breve',
+        comment: sanitizeString(item.comment, 220) || 'Revisa la mejor línea.',
+        plan: sanitizeString(item.plan, 130) || 'Mantén tus piezas activas.',
+        tone,
+      };
+    }
+  };
+
+  let cursor = 0;
+  const workerCount = Math.min(BATCH_MAX_CONCURRENCY, chunks.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < chunks.length) {
+      const idx = cursor++;
+      await runChunk(chunks[idx]);
+    }
+  });
+  await Promise.all(workers);
+
+  return {
+    model: COMMENTARY_MODEL,
+    source: 'gemini-api',
+    byPly,
   };
 }

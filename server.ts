@@ -15,9 +15,12 @@ import {
 import { AnalysisEngine } from './src/chess/analysis.ts';
 import type { Color, GameState, PieceType } from './src/chess/types.ts';
 import {
+  COMMENTARY_MODEL,
   CommentaryError,
   buildCommentaryCacheKey,
+  generateBatchChessCommentary,
   generateChessCommentary,
+  type BatchMoveCommentaryInput,
   type ChessCommentaryRequest,
 } from './server/geminiCommentary.ts';
 
@@ -813,6 +816,68 @@ app.post('/api/analyze/commentary', async (req, res) => {
     }
     res.status(500).json({
       error: err instanceof Error ? err.message : 'No se pudo generar el comentario.',
+    });
+  }
+});
+
+// Batch commentary endpoint: generates concise comments for all reviewed moves at once, caching each in KV
+app.post('/api/analyze/commentary/batch', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const rawMoves = Array.isArray(body.moves) ? (body.moves as BatchMoveCommentaryInput[]) : [];
+    const force = Boolean(body.force);
+    if (rawMoves.length === 0) {
+      res.status(400).json({ error: 'No hay jugadas para comentar.' });
+      return;
+    }
+
+    const moves = rawMoves.slice(0, 120).filter((m) => m && typeof m.fen === 'string' && m.fen.trim().length > 0 && Number.isFinite(Number(m.ply)));
+    if (moves.length === 0) {
+      res.status(400).json({ error: 'Jugadas inválidas.' });
+      return;
+    }
+
+    const keyByPly = new Map<number, string>();
+    const items: Array<{ ply: number; commentary: unknown; cached: boolean }> = [];
+    const missing: BatchMoveCommentaryInput[] = [];
+
+    for (const m of moves) {
+      const ply = Number(m.ply);
+      const cacheKey = await buildCommentaryCacheKey({ ...m, fen: m.fen.trim(), mode: 'move' });
+      keyByPly.set(ply, cacheKey);
+      if (!force) {
+        const cached = kvGet<{ commentary: unknown }>(cacheKey);
+        if (cached?.commentary) {
+          items.push({ ply, commentary: cached.commentary, cached: true });
+          continue;
+        }
+      }
+      missing.push({ ...m, ply, fen: m.fen.trim(), mode: 'move' });
+    }
+
+    let model = COMMENTARY_MODEL;
+    if (missing.length > 0) {
+      const generated = await generateBatchChessCommentary(process.env.GEMINI_API_KEY, missing);
+      model = generated.model;
+      for (const m of missing) {
+        const c = generated.byPly[m.ply];
+        if (!c) continue;
+        const cacheKey = keyByPly.get(m.ply);
+        if (cacheKey) {
+          kvPut(cacheKey, { commentary: c, model, source: 'gemini-api', savedAt: Date.now() }, 30 * 24 * 3600);
+        }
+        items.push({ ply: m.ply, commentary: c, cached: false });
+      }
+    }
+
+    res.json({ ok: true, model, storage: 'kv', generatedCount: missing.length, items });
+  } catch (err) {
+    if (err instanceof CommentaryError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'No se pudieron generar los comentarios.',
     });
   }
 });

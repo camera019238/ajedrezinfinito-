@@ -1568,6 +1568,28 @@ function AppContent() {
     currentOpening.name,
   ]);
 
+  const lastAutoCommentFenRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canUseLiveAnalysis || (activeTab !== 'play' && activeTab !== 'analysis')) return;
+    if (dockTab !== 'analysis' || !analysisRunning || !analysisSnap) return;
+    const fen = currentDisplayedFen;
+    if (apiCommentaryByFen[fen] || lastAutoCommentFenRef.current === fen) return;
+    const timer = setTimeout(() => {
+      lastAutoCommentFenRef.current = fen;
+      void handleRequestApiCommentary(false);
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [
+    canUseLiveAnalysis,
+    activeTab,
+    dockTab,
+    analysisRunning,
+    analysisSnap,
+    currentDisplayedFen,
+    apiCommentaryByFen,
+    handleRequestApiCommentary,
+  ]);
+
   const handleQuickHint = useCallback(async () => {
     if (activePuzzleId) {
       const p = TACTICAL_PUZZLES.find((item) => item.id === activePuzzleId);
