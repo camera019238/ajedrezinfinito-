@@ -12,7 +12,14 @@ import {
   parseFen,
   stateToFen,
 } from './src/chess/engine.ts';
+import { AnalysisEngine } from './src/chess/analysis.ts';
 import type { Color, GameState, PieceType } from './src/chess/types.ts';
+import {
+  CommentaryError,
+  buildCommentaryCacheKey,
+  generateChessCommentary,
+  type ChessCommentaryRequest,
+} from './server/geminiCommentary.ts';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -228,6 +235,80 @@ function saveAdminStore() {
 }
 
 loadAdminStore();
+
+// ==================== PERSISTENT ENCRYPTED KV STORE (.data/kv-store.enc) ====================
+const KV_STORE_PATH = path.resolve(DATA_DIR, 'kv-store.enc');
+interface KvEntry {
+  value: unknown;
+  expiresAt?: number;
+}
+let kvStore: Record<string, KvEntry> = {};
+
+function loadKvStore() {
+  try {
+    if (!fs.existsSync(KV_STORE_PATH)) return;
+    const raw = fs.readFileSync(KV_STORE_PATH, 'utf8');
+    const env = JSON.parse(raw) as EncryptedEnvelope;
+    const parsed = decryptJson<Record<string, KvEntry>>(env);
+    if (parsed && typeof parsed === 'object') {
+      const now = Date.now();
+      const clean: Record<string, KvEntry> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && (!v.expiresAt || v.expiresAt > now)) {
+          clean[k] = v;
+        }
+      }
+      kvStore = clean;
+    }
+  } catch {
+    kvStore = {};
+  }
+}
+
+function saveKvStore() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const now = Date.now();
+    for (const [k, v] of Object.entries(kvStore)) {
+      if (!v || (v.expiresAt && v.expiresAt <= now)) {
+        delete kvStore[k];
+      }
+    }
+    const envelope = encryptJson(kvStore);
+    fs.writeFileSync(KV_STORE_PATH, JSON.stringify(envelope, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.error('Error guardando KV cifrado:', err);
+  }
+}
+
+function kvGet<T>(key: string): T | null {
+  const entry = kvStore[key];
+  if (!entry) return null;
+  if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+    delete kvStore[key];
+    return null;
+  }
+  return entry.value as T;
+}
+
+function kvPut(key: string, value: unknown, ttlSec?: number) {
+  kvStore[key] = {
+    value,
+    expiresAt: ttlSec ? Date.now() + ttlSec * 1000 : undefined,
+  };
+  saveKvStore();
+}
+
+function kvDelete(key: string) {
+  if (key in kvStore) {
+    delete kvStore[key];
+    saveKvStore();
+  }
+}
+
+loadKvStore();
 
 // Audit Log (bounded in memory)
 interface AuditEntry {
@@ -610,6 +691,130 @@ app.get('/api/config', (_req, res) => {
     onlineCount: getOnlineCount(),
     activeRooms: rooms.size,
   });
+});
+
+// Server-side chess analysis API endpoint (supports custom board sizes & variants)
+app.post('/api/analyze', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const fen = typeof body.fen === 'string' ? body.fen.trim() : '';
+    const rows = Math.max(4, Math.min(16, Number(body.rows) || 8));
+    const cols = Math.max(4, Math.min(16, Number(body.cols) || 8));
+    const isLargeBoard = rows * cols > 64;
+    const depth = Math.max(1, Math.min(isLargeBoard ? 4 : 6, Number(body.depth) || 2));
+    const multiPv = Math.max(1, Math.min(5, Number(body.multiPv) || 3));
+    const maxNodes = Math.max(1000, Math.min(35000, Number(body.maxNodes) || (isLargeBoard ? 6000 : 14000)));
+    const maxMs = Math.max(20, Math.min(250, Number(body.maxMs) || (isLargeBoard ? 70 : 110)));
+    const includeCommentary = Boolean(body.includeCommentary);
+
+    if (!fen || fen.length > 1000) {
+      res.status(400).json({ error: 'FEN inválido.' });
+      return;
+    }
+
+    const state = parseFen(fen, rows, cols);
+    const engine = new AnalysisEngine();
+    engine.startSession();
+    const snapshot = engine.analyzeDepth(state, depth, multiPv, maxNodes, maxMs);
+
+    if (!includeCommentary) {
+      res.json({ ok: true, source: 'api', snapshot });
+      return;
+    }
+
+    const topLine = snapshot.lines[0];
+    const commentaryReq: ChessCommentaryRequest = {
+      fen,
+      rows,
+      cols,
+      lastMoveSan: typeof body.lastMoveSan === 'string' ? body.lastMoveSan : undefined,
+      openingName: typeof body.openingName === 'string' ? body.openingName : undefined,
+      evalCp: snapshot.evalCp,
+      mate: snapshot.mate,
+      pvSan: topLine ? topLine.pvSan : undefined,
+      mode: 'position',
+    };
+    try {
+      const cacheKey = await buildCommentaryCacheKey(commentaryReq);
+      if (!body.force) {
+        const cached = kvGet<{ commentary: unknown; model?: string }>(cacheKey);
+        if (cached?.commentary) {
+          res.json({
+            ok: true,
+            source: 'api',
+            snapshot,
+            commentary: cached.commentary,
+            commentaryModel: cached.model,
+            commentaryCached: true,
+            storage: 'kv',
+          });
+          return;
+        }
+      }
+      const result = await generateChessCommentary(process.env.GEMINI_API_KEY, commentaryReq);
+      kvPut(cacheKey, { commentary: result.commentary, model: result.model, savedAt: Date.now() }, 30 * 24 * 3600);
+      res.json({
+        ok: true,
+        source: 'api',
+        snapshot,
+        commentary: result.commentary,
+        commentaryModel: result.model,
+        commentaryCached: false,
+        storage: 'kv',
+      });
+    } catch (cErr) {
+      res.json({
+        ok: true,
+        source: 'api',
+        snapshot,
+        commentaryError:
+          cErr instanceof Error ? cErr.message : 'No se pudo generar el comentario.',
+      });
+    }
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'No se pudo analizar la posición.',
+    });
+  }
+});
+
+// Server-side AI commentary endpoint for positions and reviewed moves (cached in KV)
+app.post('/api/analyze/commentary', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? (req.body as ChessCommentaryRequest) : { fen: '' };
+    const fen = typeof body.fen === 'string' ? body.fen.trim() : '';
+    if (!fen || fen.length > 1000) {
+      res.status(400).json({ error: 'FEN inválido.' });
+      return;
+    }
+    const reqData: ChessCommentaryRequest = { ...body, fen };
+    const cacheKey = await buildCommentaryCacheKey(reqData);
+    if (!body.force) {
+      const cached = kvGet<{ commentary: unknown; model?: string; source?: string }>(cacheKey);
+      if (cached?.commentary) {
+        res.json({
+          ok: true,
+          commentary: cached.commentary,
+          model: cached.model,
+          source: cached.source || 'gemini-api',
+          cached: true,
+          storage: 'kv',
+        });
+        return;
+      }
+    }
+    const result = await generateChessCommentary(process.env.GEMINI_API_KEY, reqData);
+    kvPut(cacheKey, { ...result, savedAt: Date.now() }, 30 * 24 * 3600);
+    res.json({ ok: true, ...result, cached: false, storage: 'kv' });
+  } catch (err) {
+    if (err instanceof CommentaryError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'No se pudo generar el comentario.',
+    });
+  }
 });
 
 function readHttpPlayerToken(req: express.Request): string {
@@ -1514,7 +1719,10 @@ function checkUserAuthRateLimit(ip: string, max = 10, windowMs = 60_000): boolea
 function createUserSession(userId: string, ip: string): { token: string; expiresAt: number } {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + USER_SESSION_TTL_MS;
-  userSessions.set(hashToken(token), { userId, createdAt: Date.now(), expiresAt, ip });
+  const key = hashToken(token);
+  const record: UserSessionRecord = { userId, createdAt: Date.now(), expiresAt, ip };
+  userSessions.set(key, record);
+  kvPut(`sess:${key}`, record, Math.round(USER_SESSION_TTL_MS / 1000));
   return { token, expiresAt };
 }
 
@@ -1524,10 +1732,18 @@ function getAuthenticatedUserId(req: express.Request): string | null {
   const token = authHeader.slice(7).trim();
   if (token.length < 32) return null;
   const key = hashToken(token);
-  const sess = userSessions.get(key);
+  let sess = userSessions.get(key) ?? null;
+  if (!sess) {
+    const persisted = kvGet<UserSessionRecord>(`sess:${key}`);
+    if (persisted) {
+      sess = persisted;
+      userSessions.set(key, persisted);
+    }
+  }
   if (!sess) return null;
   if (Date.now() > sess.expiresAt) {
     userSessions.delete(key);
+    kvDelete(`sess:${key}`);
     return null;
   }
   return sess.userId;
@@ -1567,6 +1783,8 @@ function sanitizeUserVisualSettings(raw: unknown): Record<string, unknown> | nul
   const validSounds = new Set(['wood', 'tournament', 'crystal', 'retro']);
   const validModes = new Set(['auto', 'light', 'dark']);
 
+  const validAnimStyles = new Set(['smooth', 'snappy', 'arc', 'spring', 'fade', 'flip', 'none']);
+
   return {
     themeMode: validModes.has(String(obj.themeMode)) ? String(obj.themeMode) : 'auto',
     boardTheme: validThemes.has(String(obj.boardTheme)) ? String(obj.boardTheme) : 'emerald',
@@ -1588,6 +1806,7 @@ function sanitizeUserVisualSettings(raw: unknown): Record<string, unknown> | nul
     showBestMoveArrow: Boolean(obj.showBestMoveArrow),
     autoQueen: Boolean(obj.autoQueen),
     animationMs: Math.round(Math.max(0, Math.min(600, Number(obj.animationMs) || 0))),
+    animationStyle: validAnimStyles.has(String(obj.animationStyle)) ? String(obj.animationStyle) : 'smooth',
     boardRadius: Math.round(Math.max(0, Math.min(20, Number(obj.boardRadius) || 0))),
     flipOnTurnLocal: Boolean(obj.flipOnTurnLocal),
   };
@@ -1683,7 +1902,11 @@ app.post('/api/auth/login', (req, res) => {
 app.post('/api/auth/logout', requireUserAuth, (req: UserAuthedRequest, res) => {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.slice(7).trim();
-  if (token) userSessions.delete(hashToken(token));
+  if (token) {
+    const key = hashToken(token);
+    userSessions.delete(key);
+    kvDelete(`sess:${key}`);
+  }
   res.json({ ok: true });
 });
 
@@ -1790,6 +2013,23 @@ app.post('/api/auth/stats', requireUserAuth, (req: UserAuthedRequest, res) => {
   user.updatedAt = new Date().toISOString();
   saveUsersStore();
   res.json({ ok: true, stats: user.stats });
+});
+
+app.get('/api/auth/progress', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const progress = kvGet<Record<string, unknown>>(`user_progress:${req.authUserId}`);
+  res.json({ ok: true, progress: progress || null, storage: 'kv' });
+});
+
+app.put('/api/auth/progress', requireUserAuth, (req: UserAuthedRequest, res) => {
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const payload = {
+    solvedPuzzles: Array.isArray(body.solvedPuzzles) ? body.solvedPuzzles.slice(0, 200) : undefined,
+    quizHistory: Array.isArray(body.quizHistory) ? body.quizHistory.slice(0, 50) : undefined,
+    session: body.session && typeof body.session === 'object' ? body.session : undefined,
+    updatedAt: Date.now(),
+  };
+  kvPut(`user_progress:${req.authUserId}`, payload);
+  res.json({ ok: true, storage: 'kv', updatedAt: payload.updatedAt });
 });
 
 // ==================== HTTP + WEBSOCKET SERVER ====================

@@ -9,6 +9,7 @@ import {
   Flag,
   FlipVertical2,
   Lock,
+  MessageSquareText,
   Microscope,
   Pause,
   Play,
@@ -24,6 +25,7 @@ import {
   CLASSIFICATION_ORDER,
   formatEval,
 } from '../chess/analysis.ts';
+import { ClassificationIconSvg } from './SymbolIcons.tsx';
 import {
   cloneGameState,
   exportAnnotatedPgn,
@@ -43,6 +45,8 @@ import type {
 } from '../chess/types.ts';
 import { BoardFitFrame } from './BoardFitFrame.tsx';
 import { ChessBoard } from './ChessBoard.tsx';
+import { ApiCommentaryCard, type ApiCommentaryData } from './ApiCommentaryCard.tsx';
+import { apiUrl, isJsonResponse } from '../utils/serverUrl.ts';
 
 export interface SavedGameRef {
   id: string;
@@ -124,6 +128,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   const [pgnInput, setPgnInput] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [hoverPly, setHoverPly] = useState<number | null>(null);
+  const [apiCommentsByPly, setApiCommentsByPly] = useState<
+    Record<number, { data: ApiCommentaryData; fromKv: boolean }>
+  >({});
+  const [apiCommentLoading, setApiCommentLoading] = useState(false);
+  const [apiCommentError, setApiCommentError] = useState<string | null>(null);
+  const commentAbortRef = useRef<AbortController | null>(null);
   const chartSvgRef = useRef<SVGSVGElement | null>(null);
   const activeMoveRef = useRef<HTMLButtonElement | null>(null);
   const scrubbingRef = useRef(false);
@@ -132,7 +142,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
 
   useEffect(() => {
     setPreviewBest(false);
+    setApiCommentError(null);
   }, [viewPly]);
+
+  useEffect(() => {
+    return () => {
+      commentAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!autoPlay) return;
@@ -154,6 +171,69 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     if (!report || viewPly <= 0) return null;
     return report.moves[viewPly - 1] ?? null;
   }, [report, viewPly]);
+
+  useEffect(() => {
+    setApiCommentsByPly({});
+    setApiCommentError(null);
+  }, [report]);
+
+  const handleRequestMoveCommentary = async (force = false) => {
+    if (!activeDetail) return;
+    commentAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    commentAbortRef.current = ctrl;
+    setApiCommentLoading(true);
+    setApiCommentError(null);
+    try {
+      const res = await fetch(apiUrl('/api/analyze/commentary'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fen: activeDetail.fenAfter,
+          force,
+          rows: liveState.rows,
+          cols: liveState.cols,
+          playedMoveSan: activeDetail.san,
+          bestMoveSan: activeDetail.bestMoveSan ?? undefined,
+          classification: CLASSIFICATION_META[activeDetail.classification].label,
+          phase: PHASE_LABELS[activeDetail.phase],
+          accuracy: activeDetail.accuracy,
+          evalBefore: activeDetail.evalBefore,
+          evalAfter: activeDetail.evalAfter,
+          mate: activeDetail.mateAfter,
+          pvSan: activeDetail.bestPvSan,
+          mode: 'move',
+        }),
+        signal: ctrl.signal,
+      });
+      if (!isJsonResponse(res)) {
+        throw new Error('El servidor no devolvió una respuesta válida.');
+      }
+      const data = (await res.json()) as {
+        commentary?: ApiCommentaryData;
+        cached?: boolean;
+        storage?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.commentary) {
+        throw new Error(data.error || 'No se pudo generar el comentario.');
+      }
+      setApiCommentsByPly((prev) => ({
+        ...prev,
+        [activeDetail.ply]: {
+          data: data.commentary!,
+          fromKv: Boolean(data.cached || data.storage === 'kv'),
+        },
+      }));
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setApiCommentError(
+        err instanceof Error ? err.message : 'No se pudo conectar con la API.',
+      );
+    } finally {
+      if (commentAbortRef.current === ctrl) setApiCommentLoading(false);
+    }
+  };
 
   const displayedState = useMemo(() => {
     if (previewBest && activeDetail?.bestMove) {
@@ -229,7 +309,8 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     if (previewBest && activeDetail.bestMove) {
       return {
         coord: activeDetail.bestMove.to,
-        symbol: '★',
+        symbol: '',
+        classification: 'mejor' as const,
         bg: '#047857',
         title: `Mejor jugada: ${activeDetail.bestMoveSan ?? ''}`,
       };
@@ -238,6 +319,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     return {
       coord: activeDetail.move.to,
       symbol: meta.symbol,
+      classification: activeDetail.classification,
       bg: meta.badgeBg,
       title: `${meta.label}: ${activeDetail.san}`,
     };
@@ -752,11 +834,10 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                               {activeDetail.turn === 'w' ? '.' : '...'} {activeDetail.san}
                             </span>
                             <span className={`inline-flex items-center gap-1 text-xs font-semibold ${CLASSIFICATION_META[activeDetail.classification].colorClass}`}>
-                              {activeDetail.classification === 'libro' ? (
-                                <BookOpen className="w-3.5 h-3.5" />
-                              ) : (
-                                CLASSIFICATION_META[activeDetail.classification].symbol
-                              )}{' '}
+                              <ClassificationIconSvg
+                                classification={activeDetail.classification}
+                                className="w-3.5 h-3.5 shrink-0"
+                              />
                               {CLASSIFICATION_META[activeDetail.classification].label}
                             </span>
                             <span className="text-[11px] text-neutral-500 font-mono tabular-nums">
@@ -777,6 +858,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                             {activeDetail.tip}
                           </p>
                         )}
+                        <ApiCommentaryCard
+                          commentary={apiCommentsByPly[activeDetail.ply]?.data ?? null}
+                          loading={apiCommentLoading}
+                          error={apiCommentError}
+                          fromKv={Boolean(apiCommentsByPly[activeDetail.ply]?.fromKv)}
+                          onRetry={() => void handleRequestMoveCommentary(true)}
+                          compact
+                        />
                       </div>
 
                       <div className="md:col-span-5 lg:col-span-1 space-y-1.5 lg:space-y-2 min-w-0 lg:pt-3 lg:border-t lg:border-black/8 lg:dark:border-white/8">
@@ -793,6 +882,15 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                               {previewBest ? 'Ver jugada real' : `Ver mejor (${activeDetail.bestMoveSan})`}
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => void handleRequestMoveCommentary(Boolean(apiCommentsByPly[activeDetail.ply]))}
+                            disabled={apiCommentLoading}
+                            className="min-h-[28px] px-2.5 rounded-md border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 disabled:opacity-60 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition-colors"
+                          >
+                            <MessageSquareText className="w-3 h-3" />
+                            {apiCommentsByPly[activeDetail.ply] ? 'Regenerar comentario' : 'Comentario API'}
+                          </button>
                           <button
                             onClick={handleOpenInAnalysis}
                             className="min-h-[28px] px-2.5 rounded-md border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
@@ -1090,9 +1188,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                                 }`}
                               >
                                 {row.w.san}
-                                {wDet && CLASSIFICATION_META[wDet.classification].symbol !== '·' && (
-                                  <span className={`ml-0.5 text-[9px] ${CLASSIFICATION_META[wDet.classification].colorClass}`}>
-                                    {CLASSIFICATION_META[wDet.classification].symbol}
+                                {wDet && wDet.classification !== 'buena' && (
+                                  <span
+                                    className={`inline-flex items-center align-middle ml-0.5 ${CLASSIFICATION_META[wDet.classification].colorClass}`}
+                                    title={CLASSIFICATION_META[wDet.classification].label}
+                                  >
+                                    <ClassificationIconSvg classification={wDet.classification} className="w-3 h-3" />
                                   </span>
                                 )}
                               </button>
@@ -1112,9 +1213,12 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                                 }`}
                               >
                                 {row.b.san}
-                                {bDet && CLASSIFICATION_META[bDet.classification].symbol !== '·' && (
-                                  <span className={`ml-0.5 text-[9px] ${CLASSIFICATION_META[bDet.classification].colorClass}`}>
-                                    {CLASSIFICATION_META[bDet.classification].symbol}
+                                {bDet && bDet.classification !== 'buena' && (
+                                  <span
+                                    className={`inline-flex items-center align-middle ml-0.5 ${CLASSIFICATION_META[bDet.classification].colorClass}`}
+                                    title={CLASSIFICATION_META[bDet.classification].label}
+                                  >
+                                    <ClassificationIconSvg classification={bDet.classification} className="w-3 h-3" />
                                   </span>
                                 )}
                               </button>
@@ -1153,10 +1257,14 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                           }`}
                         >
                           <div className="min-w-0">
-                            <span className="font-mono font-semibold tabular-nums">
-                              {km.moveNumber}
-                              {km.turn === 'w' ? '.' : '...'} {km.san}{' '}
-                              <span className={meta.colorClass}>{meta.symbol}</span>
+                            <span className="font-mono font-semibold tabular-nums inline-flex items-center gap-1">
+                              <span>
+                                {km.moveNumber}
+                                {km.turn === 'w' ? '.' : '...'} {km.san}
+                              </span>
+                              <span className={meta.colorClass} title={meta.label}>
+                                <ClassificationIconSvg classification={km.classification} className="w-3.5 h-3.5" />
+                              </span>
                             </span>
                             <span className="text-neutral-500 ml-2">{km.label}</span>
                           </div>
@@ -1192,9 +1300,9 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                               }}
                               className="w-full grid grid-cols-12 items-center gap-1.5 text-[11px] hover:bg-black/3 dark:hover:bg-white/4 px-1 py-0.5 rounded"
                             >
-                              <span className="col-span-4 text-left flex items-center gap-1 min-w-0">
-                                <span className={`font-mono font-bold w-4 shrink-0 ${meta.colorClass}`}>
-                                  {meta.symbol}
+                              <span className="col-span-4 text-left flex items-center gap-1.5 min-w-0">
+                                <span className={`w-4 h-4 shrink-0 inline-flex items-center justify-center ${meta.colorClass}`}>
+                                  <ClassificationIconSvg classification={c} className="w-3.5 h-3.5" />
                                 </span>
                                 <span className="truncate">{meta.label}</span>
                               </span>

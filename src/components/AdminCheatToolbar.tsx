@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import type { AdminSecretPerks, Color, GameState, PieceType } from '../chess/types.ts';
 import { soundEngine } from '../chess/sounds.ts';
+import { ChevronDownMiniSvg, ChevronUpMiniSvg } from './SymbolIcons.tsx';
 
 interface AdminCheatToolbarProps {
   adminToken: string | null;
@@ -64,10 +65,11 @@ export const AdminCheatToolbar: React.FC<AdminCheatToolbarProps> = ({
         <button
           type="button"
           onClick={() => setCollapsed(false)}
-          className="px-2 py-0.5 rounded-md text-[10px] font-mono text-neutral-400/80 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors select-none"
+          className="px-2 py-0.5 rounded-md text-[10px] font-mono text-neutral-400/80 hover:text-neutral-700 dark:hover:text-neutral-200 hover:bg-black/5 dark:hover:bg-white/5 transition-colors select-none inline-flex items-center gap-0.5"
           title="Opciones de visor"
         >
-          Visor ▾
+          <span>Visor</span>
+          <ChevronDownMiniSvg className="w-3 h-3" />
         </button>
       </div>
     );
@@ -193,10 +195,10 @@ export const AdminCheatToolbar: React.FC<AdminCheatToolbarProps> = ({
             setShowSummonMenu(false);
             setCollapsed(true);
           }}
-          className="text-[10px] text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 px-1.5 py-0.5 shrink-0"
+          className="text-[10px] text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 px-1.5 py-0.5 shrink-0 inline-flex items-center"
           title="Ocultar visor"
         >
-          ▲
+          <ChevronUpMiniSvg className="w-3.5 h-3.5" />
         </button>
       </div>
     </div>

@@ -57,6 +57,10 @@ class ErrorBoundary extends React.Component<
     try {
       localStorage.removeItem('ajedrez_infinito_settings_v1');
       localStorage.removeItem('ajedrez_infinito_games_v1');
+      localStorage.removeItem('ajedrez_infinito_progress_v1');
+      localStorage.removeItem('ajedrez_infinito_puzzles_v1');
+      localStorage.removeItem('ajedrez_infinito_quizzes_v1');
+      localStorage.removeItem('ajedrez_infinito_mp_prefs_v1');
     } catch {
       // ignore storage errors
     }
@@ -94,8 +98,48 @@ class ErrorBoundary extends React.Component<
   }
 }
 
-createRoot(document.getElementById('root')!).render(
-  <ErrorBoundary>
-    <App />
-  </ErrorBoundary>,
-);
+function renderFatalFallback(message: string) {
+  const root = document.getElementById('root');
+  if (!root || root.childElementCount > 0) return;
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#f6f5f2;color:#141619;font-family:system-ui,sans-serif';
+  const card = document.createElement('div');
+  card.style.cssText = 'max-width:420px;width:100%;background:#fff;border:1px solid rgba(0,0,0,0.1);border-radius:12px;padding:24px;text-align:center';
+  const title = document.createElement('h1');
+  title.style.cssText = 'font-size:18px;font-weight:600;margin:0 0 8px';
+  title.textContent = 'No se pudo iniciar la aplicación';
+  const msg = document.createElement('p');
+  msg.style.cssText = 'font-size:12px;color:#525252;word-break:break-word;margin:0 0 16px';
+  msg.textContent = message;
+  const btn = document.createElement('button');
+  btn.textContent = 'Recargar y limpiar caché';
+  btn.style.cssText = 'padding:8px 16px;border-radius:8px;border:none;background:#047857;color:#fff;font-size:12px;font-weight:600;cursor:pointer';
+  btn.onclick = () => {
+    try {
+      localStorage.removeItem('ajedrez_infinito_progress_v1');
+      localStorage.removeItem('ajedrez_infinito_quizzes_v1');
+    } catch {
+      // ignore
+    }
+    if (typeof window.caches !== 'undefined') {
+      window.caches.keys().then((keys) => Promise.all(keys.map((k) => window.caches.delete(k)))).finally(() => window.location.reload());
+    } else {
+      window.location.reload();
+    }
+  };
+  card.appendChild(title);
+  card.appendChild(msg);
+  card.appendChild(btn);
+  wrap.appendChild(card);
+  root.appendChild(wrap);
+}
+
+try {
+  createRoot(document.getElementById('root')!).render(
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>,
+  );
+} catch (err) {
+  renderFatalFallback(err instanceof Error ? err.message : 'Error inesperado al iniciar.');
+}

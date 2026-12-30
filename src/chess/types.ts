@@ -217,6 +217,18 @@ export type PieceSetId = 'staunton' | 'neo' | 'editorial' | 'minimal';
 
 export type SoundPackId = 'wood' | 'tournament' | 'crystal' | 'retro';
 
+export type AnimationStyleId = 'smooth' | 'snappy' | 'arc' | 'spring' | 'fade' | 'flip' | 'none';
+
+export const ANIMATION_STYLES: { id: AnimationStyleId; label: string; desc: string }[] = [
+  { id: 'smooth', label: 'Clásico', desc: 'Deslizamiento suave y natural' },
+  { id: 'snappy', label: 'Torneo', desc: 'Seco, directo y ultrarrápido' },
+  { id: 'arc', label: 'Salto', desc: 'Elevación parabólica con escala' },
+  { id: 'spring', label: 'Rebote', desc: 'Muelle elástico al aterrizar' },
+  { id: 'fade', label: 'Portal', desc: 'Desvanecer y aparecer en destino' },
+  { id: 'flip', label: 'Giro 3D', desc: 'Rotación con perspectiva al mover' },
+  { id: 'none', label: 'Sin anim.', desc: 'Movimiento instantáneo' },
+];
+
 export type ThemeMode = 'auto' | 'light' | 'dark';
 
 export interface VisualSettings {
@@ -239,6 +251,7 @@ export interface VisualSettings {
   showBestMoveArrow: boolean;
   autoQueen: boolean;
   animationMs: number; // 0..600
+  animationStyle: AnimationStyleId;
   boardRadius: number; // 0..20
   flipOnTurnLocal: boolean;
 }
@@ -353,6 +366,7 @@ export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   showBestMoveArrow: true,
   autoQueen: false,
   animationMs: 140,
+  animationStyle: 'smooth',
   boardRadius: 10,
   flipOnTurnLocal: false,
 };

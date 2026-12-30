@@ -14,9 +14,11 @@ import {
   Flag,
   FlipVertical2,
   History,
+  Home,
   Lightbulb,
   Lock,
   Maximize2,
+  MessageSquareText,
   Microscope,
   Minimize2,
   Palette,
@@ -60,6 +62,7 @@ import {
 } from './chess/engine.ts';
 import { BOT_LEVELS } from './chess/presets.ts';
 import { soundEngine } from './chess/sounds.ts';
+import { ClassificationIconSvg, ScrollDocumentSvg, TrophySvg } from './components/SymbolIcons.tsx';
 import type {
   AdminSecretPerks,
   AnalysisSnapshot,
@@ -77,16 +80,19 @@ import type {
 import { DEFAULT_ADMIN_PERKS, DEFAULT_VISUAL_SETTINGS, PIECE_NAMES_ES } from './chess/types.ts';
 import { AdminCheatToolbar } from './components/AdminCheatToolbar.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
+import { ApiCommentaryCard, type ApiCommentaryData } from './components/ApiCommentaryCard.tsx';
 import { BoardEditorView } from './components/BoardEditorView.tsx';
 import { BoardFitFrame } from './components/BoardFitFrame.tsx';
 import { ChessBoard } from './components/ChessBoard.tsx';
 import { ChessPiece } from './components/ChessPiece.tsx';
 import { EvalSparkline } from './components/EvalSparkline.tsx';
 import { GameReviewView } from './components/GameReviewView.tsx';
+import { MainMenuView } from './components/MainMenuView.tsx';
 import type { WsPacketLog } from './components/MultiplayerView.tsx';
 import { MultiplayerView } from './components/MultiplayerView.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { QuizGeneratorView } from './components/QuizGeneratorView.tsx';
 import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 import { LocalAuthProvider, useLocalAuth } from './auth/LocalAuthContext.tsx';
 import { FirebaseAccountButton } from './components/FirebaseAccountButton.tsx';
@@ -94,7 +100,7 @@ import { FirebaseProvider, useFirebase } from './firebase/FirebaseContext.tsx';
 import { TACTICAL_PUZZLES, algebraicToCoord } from './chess/puzzles.ts';
 import { apiUrl, isJsonResponse } from './utils/serverUrl.ts';
 
-type AppTab = 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
+type AppTab = 'menu' | 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
 type DockTab = 'analysis' | 'moves' | 'bot' | 'puzzles' | 'saved';
 
@@ -129,12 +135,95 @@ interface SavedGame {
 
 const STORAGE_SETTINGS_KEY = 'ajedrez_infinito_settings_v1';
 const STORAGE_GAMES_KEY = 'ajedrez_infinito_games_v1';
+const STORAGE_SESSION_KEY = 'ajedrez_infinito_progress_v1';
+
+interface LocalProgressSnapshot {
+  initialState?: GameState;
+  liveState?: GameState;
+  viewPly?: number;
+  playMode?: PlayMode;
+  playerColor?: Color;
+  botLevelId?: string;
+  flipped?: boolean;
+  activeTab?: AppTab;
+  dockTab?: DockTab;
+  clockPresetId?: string;
+  clockWhiteSec?: number;
+  clockBlackSec?: number;
+  activePuzzleId?: string | null;
+  secretFilter?: 'none' | 'matrix' | 'disco' | 'retro';
+  mobileFocusMode?: boolean;
+}
+
+function isValidGameState(st: unknown): st is GameState {
+  if (!st || typeof st !== 'object') return false;
+  const g = st as Partial<GameState>;
+  if (
+    typeof g.rows !== 'number' ||
+    typeof g.cols !== 'number' ||
+    g.rows < 4 ||
+    g.rows > 16 ||
+    g.cols < 4 ||
+    g.cols > 16 ||
+    !Array.isArray(g.board) ||
+    g.board.length !== g.rows ||
+    !Array.isArray(g.history) ||
+    (g.turn !== 'w' && g.turn !== 'b') ||
+    typeof g.status !== 'string'
+  ) {
+    return false;
+  }
+  for (let r = 0; r < g.rows; r++) {
+    const row = g.board[r];
+    if (!Array.isArray(row) || row.length !== g.cols) return false;
+  }
+  for (let i = 0; i < g.history.length; i++) {
+    const h = g.history[i];
+    if (!h || typeof h !== 'object' || !h.move || !h.move.from || !h.move.to || typeof h.san !== 'string') {
+      return false;
+    }
+  }
+  return true;
+}
+
+const VALID_APP_TABS: ReadonlySet<string> = new Set(['menu', 'play', 'review', 'analysis', 'customize', 'multiplayer', 'admin']);
+const VALID_PLAY_MODES: ReadonlySet<string> = new Set(['bot', 'local', 'analysis']);
+const VALID_DOCK_TABS: ReadonlySet<string> = new Set(['analysis', 'moves', 'bot', 'puzzles', 'saved']);
+const VALID_SECRET_FILTERS: ReadonlySet<string> = new Set(['none', 'matrix', 'disco', 'retro']);
+
+function loadLocalProgress(): LocalProgressSnapshot {
+  try {
+    const raw = localStorage.getItem(STORAGE_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as LocalProgressSnapshot;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const validInit = isValidGameState(parsed.initialState) ? parsed.initialState : undefined;
+    const validLive = isValidGameState(parsed.liveState) ? parsed.liveState : undefined;
+    const sameDims = Boolean(validInit && validLive && validInit.rows === validLive.rows && validInit.cols === validLive.cols);
+    return {
+      ...parsed,
+      initialState: sameDims ? validInit : undefined,
+      liveState: sameDims ? validLive : undefined,
+      activeTab: parsed.activeTab && VALID_APP_TABS.has(parsed.activeTab) && parsed.activeTab !== 'admin' ? parsed.activeTab : undefined,
+      playMode: parsed.playMode && VALID_PLAY_MODES.has(parsed.playMode) ? parsed.playMode : undefined,
+      dockTab: parsed.dockTab && VALID_DOCK_TABS.has(parsed.dockTab) ? parsed.dockTab : undefined,
+      playerColor: parsed.playerColor === 'w' || parsed.playerColor === 'b' ? parsed.playerColor : undefined,
+      secretFilter: parsed.secretFilter && VALID_SECRET_FILTERS.has(parsed.secretFilter) ? parsed.secretFilter : undefined,
+      clockWhiteSec: typeof parsed.clockWhiteSec === 'number' && Number.isFinite(parsed.clockWhiteSec) ? Math.max(0, parsed.clockWhiteSec) : undefined,
+      clockBlackSec: typeof parsed.clockBlackSec === 'number' && Number.isFinite(parsed.clockBlackSec) ? Math.max(0, parsed.clockBlackSec) : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
 
 function loadSettings(): VisualSettings {
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
     if (!raw) return DEFAULT_VISUAL_SETTINGS;
-    return { ...DEFAULT_VISUAL_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_VISUAL_SETTINGS;
+    return { ...DEFAULT_VISUAL_SETTINGS, ...parsed };
   } catch {
     return DEFAULT_VISUAL_SETTINGS;
   }
@@ -177,20 +266,31 @@ function AppContent() {
     saveLocalAccountGame,
     deleteLocalAccountGame,
     recordLocalAccountOutcome,
+    saveLocalAccountProgress,
+    loadLocalAccountProgress,
   } = useLocalAuth();
+  const savedProgress = useMemo(() => loadLocalProgress(), []);
   const [settings, setSettings] = useState<VisualSettings>(loadSettings);
-  const [activeTab, setActiveTab] = useState<AppTab>('play');
+  const [activeTab, setActiveTab] = useState<AppTab>('menu');
   const [customizeSubTab, setCustomizeSubTab] = useState<'editor' | 'visuals'>('editor');
-  const [dockTab, setDockTab] = useState<DockTab>('analysis');
+  const [dockTab, setDockTab] = useState<DockTab>(() => savedProgress.dockTab ?? 'analysis');
 
-  // Core game & navigation state
-  const [initialState, setInitialState] = useState<GameState>(() => createStandardState());
-  const [liveState, setLiveState] = useState<GameState>(() => createStandardState());
-  const [viewPly, setViewPly] = useState<number>(0); // 0 = initial, history.length = latest
-  const [playMode, setPlayMode] = useState<PlayMode>('bot');
-  const [playerColor, setPlayerColor] = useState<Color>('w');
-  const [botLevelId, setBotLevelId] = useState('starter');
-  const [flipped, setFlipped] = useState(false);
+  // Core game & navigation state (hydrated from localStorage)
+  const [initialState, setInitialState] = useState<GameState>(
+    () => savedProgress.initialState ?? createStandardState(),
+  );
+  const [liveState, setLiveState] = useState<GameState>(
+    () => savedProgress.liveState ?? createStandardState(),
+  );
+  const [viewPly, setViewPly] = useState<number>(() => {
+    const len = savedProgress.liveState?.history.length ?? 0;
+    const savedPly = savedProgress.viewPly;
+    return typeof savedPly === 'number' && savedPly >= 0 && savedPly <= len ? savedPly : len;
+  });
+  const [playMode, setPlayMode] = useState<PlayMode>(() => savedProgress.playMode ?? 'bot');
+  const [playerColor, setPlayerColor] = useState<Color>(() => savedProgress.playerColor ?? 'w');
+  const [botLevelId, setBotLevelId] = useState<string>(() => savedProgress.botLevelId ?? 'starter');
+  const [flipped, setFlipped] = useState<boolean>(() => Boolean(savedProgress.flipped));
   const [drawMode, setDrawMode] = useState(false);
   const [customArrows, setCustomArrows] = useState<Arrow[]>([]);
   const [botThinking, setBotThinking] = useState(false);
@@ -198,6 +298,13 @@ function AppContent() {
   // Infinite Analysis state
   const [analysisRunning, setAnalysisRunning] = useState(false);
   const [analysisSnap, setAnalysisSnap] = useState<AnalysisSnapshot | null>(null);
+  const [analysisSource, setAnalysisSource] = useState<'api' | 'local' | null>(null);
+  const [apiCommentaryByFen, setApiCommentaryByFen] = useState<
+    Record<string, { data: ApiCommentaryData; fromKv: boolean }>
+  >({});
+  const [apiCommentaryLoading, setApiCommentaryLoading] = useState(false);
+  const [apiCommentaryError, setApiCommentaryError] = useState<string | null>(null);
+  const commentaryAbortRef = useRef<AbortController | null>(null);
   const [reviewEvals, setReviewEvals] = useState<number[]>([]);
   const [reviewClasses, setReviewClasses] = useState<MoveClassification[]>([]);
   const [reviewAccuracy, setReviewAccuracy] = useState<{ w: number; b: number } | null>(null);
@@ -228,24 +335,37 @@ function AppContent() {
   const [rivalPanicText, setRivalPanicText] = useState<string | null>(null);
   const [showBribeModal, setShowBribeModal] = useState(false);
   const [confettiKey, setConfettiKey] = useState<number | null>(null);
-  const [secretFilter, setSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>('none');
+  const [secretFilter, setSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>(
+    () => savedProgress.secretFilter ?? 'none',
+  );
   const [stealthToolbarHidden, setStealthToolbarHidden] = useState(false);
   const [mobileDockOpen, setMobileDockOpen] = useState(false);
-  const [mobileFocusMode, setMobileFocusMode] = useState(false);
+  const [mobileFocusMode, setMobileFocusMode] = useState<boolean>(() =>
+    Boolean(savedProgress.mobileFocusMode),
+  );
   const titleTapCountRef = useRef<{ count: number; last: number }>({ count: 0, last: 0 });
   const konamiIdxRef = useRef(0);
 
   // Local Clock state (optional, for bot & 2 jug.)
-  const [clockPresetId, setClockPresetId] = useState<string>('off');
-  const [clockWhiteSec, setClockWhiteSec] = useState(0);
-  const [clockBlackSec, setClockBlackSec] = useState(0);
+  const [clockPresetId, setClockPresetId] = useState<string>(
+    () => savedProgress.clockPresetId ?? 'off',
+  );
+  const [clockWhiteSec, setClockWhiteSec] = useState<number>(
+    () => savedProgress.clockWhiteSec ?? 0,
+  );
+  const [clockBlackSec, setClockBlackSec] = useState<number>(
+    () => savedProgress.clockBlackSec ?? 0,
+  );
 
   // Auto-replay state
   const [autoReplaying, setAutoReplaying] = useState(false);
 
   // Tactical Puzzles state
-  const [activePuzzleId, setActivePuzzleId] = useState<string | null>(null);
+  const [activePuzzleId, setActivePuzzleId] = useState<string | null>(
+    () => savedProgress.activePuzzleId ?? null,
+  );
   const [puzzleHintVisible, setPuzzleHintVisible] = useState(false);
+  const [showQuizModal, setShowQuizModal] = useState(false);
   const [solvedPuzzles, setSolvedPuzzles] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_PUZZLES_KEY);
@@ -364,6 +484,48 @@ function AppContent() {
     }, 1200);
     return () => clearTimeout(timer);
   }, [settings, user, profile, localUser, saveCloudSettings, saveLocalAccountSettings]);
+
+  // Persist active match, move history, clock, puzzle & view state locally (never admin tokens/passwords)
+  useEffect(() => {
+    try {
+      const payload: LocalProgressSnapshot = {
+        initialState,
+        liveState,
+        viewPly: Math.max(0, Math.min(viewPly, liveState.history.length)),
+        playMode,
+        playerColor,
+        botLevelId,
+        flipped,
+        activeTab: activeTab === 'admin' ? 'menu' : activeTab,
+        dockTab,
+        clockPresetId,
+        clockWhiteSec,
+        clockBlackSec,
+        activePuzzleId,
+        secretFilter,
+        mobileFocusMode,
+      };
+      localStorage.setItem(STORAGE_SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [
+    initialState,
+    liveState,
+    viewPly,
+    playMode,
+    playerColor,
+    botLevelId,
+    flipped,
+    activeTab,
+    dockTab,
+    clockPresetId,
+    clockWhiteSec,
+    clockBlackSec,
+    activePuzzleId,
+    secretFilter,
+    mobileFocusMode,
+  ]);
 
   // Automatic Dark Mode sync with prefers-color-scheme
   useEffect(() => {
@@ -687,7 +849,7 @@ function AppContent() {
         setBoardShakeKey(Date.now());
         setTimeout(() => setNuclearBlast(null), 800);
         soundEngine.playMeme('boom', 0.95);
-        showToast(`💥 ¡DETONACIÓN NUCLEAR TÁCTICA! (${vaporizedCount} piezas enemigas vaporizadas)`);
+        showToast(`¡DETONACIÓN NUCLEAR TÁCTICA! (${vaporizedCount} piezas enemigas vaporizadas)`);
         nextGameState = blastState;
       }
 
@@ -828,7 +990,7 @@ function AppContent() {
     nextState.board[coord.r][coord.c] = null;
     setLiveState(nextState);
     showToast(
-      `⚡ ¡${PIECE_NAMES_ES[targetPiece.type]} ${targetPiece.color === 'w' ? 'blanca' : 'negra'} desintegrada por el rayo orbital!`,
+      `¡${PIECE_NAMES_ES[targetPiece.type]} ${targetPiece.color === 'w' ? 'blanca' : 'negra'} desintegrada por el rayo orbital!`,
     );
     setLaserAiming(false);
   };
@@ -842,7 +1004,7 @@ function AppContent() {
     nextState.board[coord.r][coord.c] = { ...p, type: nextType };
     setLiveState(nextState);
     soundEngine.playMeme('magic', 0.85);
-    showToast(`👑 ¡Alquimia Divina! Pieza transmutada a ${PIECE_NAMES_ES[nextType]}.`);
+    showToast(`¡Alquimia Divina! Pieza transmutada a ${PIECE_NAMES_ES[nextType]}.`);
   };
 
   const handleSummonDrop = (coord: Coord) => {
@@ -859,7 +1021,7 @@ function AppContent() {
     setLiveState(nextState);
     soundEngine.playMeme('bonk', 0.8);
     showToast(
-      `🪂 ¡${PIECE_NAMES_ES[summoningPiece]} paracaidista desplegado en ${coordToAlgebraic(coord, nextState.rows)}!`,
+      `¡${PIECE_NAMES_ES[summoningPiece]} paracaidista desplegado en ${coordToAlgebraic(coord, nextState.rows)}!`,
     );
     setSummoningPiece(null);
   };
@@ -872,7 +1034,7 @@ function AppContent() {
       setBotThinking(false);
     }
     setRivalPanicText('¡¿EL TIEMPO SE HA DETENIDO?! ¡NO ME PUEDO MOVER!');
-    showToast('⏳ ¡ZA WARUDO! El rival ha quedado aturdido y paralizado en su cálculo.');
+    showToast('¡ZA WARUDO! El rival ha quedado aturdido y paralizado en su cálculo.');
   };
 
   const handleBribeReferee = () => {
@@ -882,7 +1044,7 @@ function AppContent() {
     nextState.winner = playerColor;
     setLiveState(nextState);
     setShowBribeModal(true);
-    showToast('⚖️ ¡Soborno procesado! Victoria legal concedida por el Comité Arbitral.');
+    showToast('¡Soborno procesado! Victoria legal concedida por el Comité Arbitral.');
   };
 
   const handleFlipTable = () => {
@@ -901,8 +1063,8 @@ function AppContent() {
       }
     }
     setLiveState(nextState);
-    setRivalPanicText('(╯°□°)╯ ¡EL RIVAL HA VOLCADO EL TABLERO!');
-    showToast(`💥 (╯°□°)╯︵ ┻━┻ ¡Has volcado el tablero! ${removed} piezas rivales salieron volando.`);
+    setRivalPanicText('¡EL RIVAL HA VOLCADO EL TABLERO!');
+    showToast(`¡Has volcado el tablero! ${removed} piezas rivales salieron volando.`);
   };
 
   const triggerConfetti = useCallback(() => {
@@ -946,7 +1108,7 @@ function AppContent() {
       }
       return;
     }
-    switchTab('play');
+    switchTab('menu');
   };
 
   // Easter eggs & secret keyboard shortcuts (Konami code, Ctrl+Shift+H stealth, C confetti)
@@ -1048,42 +1210,86 @@ function AppContent() {
     initialState,
   ]);
 
-  // Infinite Depth-Iterative Analysis Loop (strictly gated until game finishes or admin override)
+  // Infinite Depth-Iterative Analysis Loop via server API (with seamless local offline fallback)
   useEffect(() => {
     const shouldRun =
       canUseLiveAnalysis && analysisRunning && (activeTab === 'analysis' || activeTab === 'play');
     if (!shouldRun) {
       engineRef.current.abort();
       if (analysisTimerRef.current) clearTimeout(analysisTimerRef.current);
-      if (!canUseLiveAnalysis) setAnalysisSnap(null);
+      if (!canUseLiveAnalysis) {
+        setAnalysisSnap(null);
+        setAnalysisSource(null);
+      }
       return;
     }
 
     const engine = engineRef.current;
     engine.startSession();
     let cancelled = false;
+    let useLocalFallback = false;
     let currentDepth = 1;
+    let activeController: AbortController | null = null;
     const isLargeBoard = displayedState.rows * displayedState.cols > 64;
     const maxCap = isLargeBoard ? 3 : 6;
+    const fen = stateToFen(displayedState);
 
-    const step = () => {
+    const step = async () => {
       if (cancelled) return;
+      const maxNodes = isLargeBoard ? 6000 : currentDepth <= 3 ? 12000 : 18000;
+      const maxMs = isLargeBoard ? 65 : 100;
+
       try {
-        const snap = engine.analyzeDepth(
-          displayedState,
-          currentDepth,
-          3,
-          isLargeBoard ? 6000 : currentDepth <= 3 ? 12000 : 18000,
-          isLargeBoard ? 65 : 85,
-        );
-        if (cancelled) return;
+        let snap: AnalysisSnapshot | null = null;
+
+        if (!useLocalFallback) {
+          activeController = new AbortController();
+          const timeoutId = setTimeout(() => activeController?.abort(), 3500);
+          try {
+            const res = await fetch(apiUrl('/api/analyze'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: activeController.signal,
+              body: JSON.stringify({
+                fen,
+                rows: displayedState.rows,
+                cols: displayedState.cols,
+                depth: currentDepth,
+                multiPv: 3,
+                maxNodes,
+                maxMs,
+              }),
+            });
+            clearTimeout(timeoutId);
+            if (res.ok && isJsonResponse(res)) {
+              const data = (await res.json()) as { snapshot?: AnalysisSnapshot };
+              if (data?.snapshot) {
+                snap = data.snapshot;
+                if (!cancelled) setAnalysisSource('api');
+              }
+            } else {
+              useLocalFallback = true;
+            }
+          } catch {
+            clearTimeout(timeoutId);
+            if (cancelled) return;
+            useLocalFallback = true;
+          }
+        }
+
+        if (!snap && !cancelled) {
+          snap = engine.analyzeDepth(displayedState, currentDepth, 3, maxNodes, maxMs);
+          setAnalysisSource('local');
+        }
+
+        if (cancelled || !snap) return;
         setAnalysisSnap({ ...snap, isRunning: currentDepth < maxCap });
 
         if (snap.mate !== null || currentDepth >= maxCap) {
           return;
         }
         currentDepth++;
-        analysisTimerRef.current = setTimeout(step, 80);
+        analysisTimerRef.current = setTimeout(step, useLocalFallback ? 80 : 110);
       } catch (err) {
         console.error('Error en análisis:', err);
         setAnalysisRunning(false);
@@ -1094,6 +1300,7 @@ function AppContent() {
 
     return () => {
       cancelled = true;
+      activeController?.abort();
       engine.abort();
       if (analysisTimerRef.current) clearTimeout(analysisTimerRef.current);
     };
@@ -1227,7 +1434,141 @@ function AppContent() {
     [showToast],
   );
 
-  const handleQuickHint = useCallback(() => {
+  const currentDisplayedFen = useMemo(() => stateToFen(displayedState), [displayedState]);
+  const currentApiCommentaryEntry = apiCommentaryByFen[currentDisplayedFen] ?? null;
+  const currentApiCommentary = currentApiCommentaryEntry?.data ?? null;
+
+  useEffect(() => {
+    setApiCommentaryError(null);
+  }, [currentDisplayedFen]);
+
+  useEffect(() => {
+    return () => {
+      commentaryAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Load/sync puzzle progress from KV when signed into independent account
+  useEffect(() => {
+    if (!localUser) return;
+    let cancelled = false;
+    (async () => {
+      const remote = await loadLocalAccountProgress();
+      if (cancelled || !remote) return;
+      if (Array.isArray(remote.solvedPuzzles) && remote.solvedPuzzles.length > 0) {
+        setSolvedPuzzles((prev) => {
+          const merged = Array.from(new Set([...prev, ...(remote.solvedPuzzles as string[])]));
+          try {
+            localStorage.setItem(STORAGE_PUZZLES_KEY, JSON.stringify(merged));
+          } catch {
+            // ignore
+          }
+          return merged;
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [localUser, loadLocalAccountProgress]);
+
+  useEffect(() => {
+    if (!localUser) return;
+    const t = setTimeout(() => {
+      let quizHistory: unknown[] | undefined;
+      try {
+        const raw = localStorage.getItem('ajedrez_infinito_quizzes_v1');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) quizHistory = parsed;
+        }
+      } catch {
+        // ignore
+      }
+      void saveLocalAccountProgress({
+        solvedPuzzles,
+        quizHistory,
+      });
+    }, 1000);
+    return () => clearTimeout(t);
+  }, [localUser, solvedPuzzles, saveLocalAccountProgress]);
+
+  const handleRequestApiCommentary = useCallback(async (force = false) => {
+    const fen = currentDisplayedFen;
+    if (!force && apiCommentaryByFen[fen]) return;
+    commentaryAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    commentaryAbortRef.current = ctrl;
+    setApiCommentaryLoading(true);
+    setApiCommentaryError(null);
+
+    try {
+      const topLine = analysisSnap?.lines?.[0];
+      const lastMove = displayedState.history[displayedState.history.length - 1];
+      const res = await fetch(apiUrl('/api/analyze/commentary'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fen,
+          force,
+          rows: displayedState.rows,
+          cols: displayedState.cols,
+          lastMoveSan: lastMove?.san,
+          evalCp: analysisSnap?.evalCp ?? reviewEvals[viewPly] ?? null,
+          mate: analysisSnap?.mate ?? null,
+          pvSan: topLine?.pvSan,
+          openingName: currentOpening.name
+            ? `${currentOpening.eco ? `${currentOpening.eco} · ` : ''}${currentOpening.name}`
+            : undefined,
+          mode: 'position',
+        }),
+        signal: ctrl.signal,
+      });
+
+      if (!isJsonResponse(res)) {
+        throw new Error('El servidor no devolvió una respuesta válida.');
+      }
+      const data = (await res.json()) as {
+        ok?: boolean;
+        commentary?: ApiCommentaryData;
+        cached?: boolean;
+        storage?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.commentary) {
+        throw new Error(data.error || 'No se pudo generar el comentario.');
+      }
+      setApiCommentaryByFen((prev) => ({
+        ...prev,
+        [fen]: {
+          data: data.commentary!,
+          fromKv: Boolean(data.cached || data.storage === 'kv'),
+        },
+      }));
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      setApiCommentaryError(
+        err instanceof Error ? err.message : 'No se pudo conectar con la API.',
+      );
+    } finally {
+      if (commentaryAbortRef.current === ctrl) {
+        setApiCommentaryLoading(false);
+      }
+    }
+  }, [
+    currentDisplayedFen,
+    apiCommentaryByFen,
+    analysisSnap,
+    displayedState.history,
+    displayedState.rows,
+    displayedState.cols,
+    reviewEvals,
+    viewPly,
+    currentOpening.eco,
+    currentOpening.name,
+  ]);
+
+  const handleQuickHint = useCallback(async () => {
     if (activePuzzleId) {
       const p = TACTICAL_PUZZLES.find((item) => item.id === activePuzzleId);
       if (p) {
@@ -1240,10 +1581,34 @@ function AppContent() {
       return;
     }
     if (!canUseLiveAnalysis) return;
-    const eng = secretEngineRef.current;
-    eng.startSession();
-    const snap = eng.analyzeDepth(displayedState, 2, 1, 8000, 90);
-    if (snap.bestMove) {
+    let snap: AnalysisSnapshot | null = null;
+    try {
+      const res = await fetch(apiUrl('/api/analyze'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fen: stateToFen(displayedState),
+          rows: displayedState.rows,
+          cols: displayedState.cols,
+          depth: 3,
+          multiPv: 1,
+          maxNodes: 10000,
+          maxMs: 120,
+        }),
+      });
+      if (res.ok && isJsonResponse(res)) {
+        const data = (await res.json()) as { snapshot?: AnalysisSnapshot };
+        if (data?.snapshot) snap = data.snapshot;
+      }
+    } catch {
+      // Fallback to local engine below
+    }
+    if (!snap) {
+      const eng = secretEngineRef.current;
+      eng.startSession();
+      snap = eng.analyzeDepth(displayedState, 2, 1, 8000, 90);
+    }
+    if (snap?.bestMove) {
       setCustomArrows([
         { from: snap.bestMove.from, to: snap.bestMove.to, color: '#10b981', dashed: true },
       ]);
@@ -1493,48 +1858,66 @@ function AppContent() {
       {/* Top Bar Contract: 3 zones (Wordmark — Nav Links — Primary Action) */}
       <header
         className={`relative shrink-0 z-30 h-11 sm:h-12 bg-[#f6f5f2] dark:bg-[#121417] border-b border-black/10 dark:border-white/10 ${
-          mobileFocusMode ? 'hidden lg:block' : ''
+          mobileFocusMode && isPlayOrAnalysis ? 'hidden lg:block' : ''
         }`}
       >
-        <div className="max-w-7xl h-full mx-auto px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-8">
-          <button
-            onClick={handleTitleTap}
-            className="font-display text-sm sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left select-none"
-          >
-            Ajedrez Infinito
-          </button>
+        <div className="max-w-7xl h-full mx-auto px-2.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-6">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 shrink-0">
+            {activeTab !== 'menu' && (
+              <button
+                type="button"
+                onClick={() => switchTab('menu')}
+                aria-label="Volver al menú"
+                title="Menú principal"
+                className="inline-flex items-center justify-center gap-1 min-h-[34px] px-2 sm:px-2.5 rounded-lg bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-neutral-700 dark:text-neutral-200 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Home className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Menú</span>
+              </button>
+            )}
+            <button
+              onClick={handleTitleTap}
+              className="font-display text-sm sm:text-lg font-semibold tracking-tight whitespace-nowrap shrink-0 text-left select-none"
+            >
+              Ajedrez Infinito
+            </button>
+          </div>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-neutral-600 dark:text-neutral-400">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => switchTab(item.id)}
-                  className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
-                    active
-                      ? 'text-neutral-900 dark:text-white border-emerald-700 dark:border-emerald-500'
-                      : 'border-transparent hover:text-neutral-900 dark:hover:text-white'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
+          {activeTab !== 'menu' && (
+            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-neutral-600 dark:text-neutral-400">
+              {navItems.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => switchTab(item.id)}
+                    className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
+                      active
+                        ? 'text-neutral-900 dark:text-white border-emerald-700 dark:border-emerald-500'
+                        : 'border-transparent hover:text-neutral-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {!inActiveMatch && <PWAInstallButton />}
-            {!inActiveMatch && <FirebaseAccountButton />}
-            <button
-              onClick={() => {
-                startNewStandardGame(undefined, 'bot');
-                setActiveTab('play');
-              }}
-              className="min-h-[34px] px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
-            >
-              Nueva partida
-            </button>
+            {(!inActiveMatch || activeTab === 'menu') && <PWAInstallButton />}
+            {activeTab !== 'menu' && <FirebaseAccountButton />}
+            {activeTab !== 'menu' && (
+              <button
+                onClick={() => {
+                  startNewStandardGame(undefined, 'bot');
+                  setActiveTab('play');
+                }}
+                className="min-h-[34px] px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+              >
+                Nueva partida
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -1560,9 +1943,35 @@ function AppContent() {
         className={`flex-1 w-full max-w-6xl lg:max-w-[1440px] mx-auto ${
           isLockedViewport
             ? 'min-h-0 flex flex-col overflow-hidden px-1 sm:px-4 lg:px-6 pt-1 sm:pt-2 lg:pt-3 pb-1 sm:pb-2 lg:pb-4'
-            : 'px-3 sm:px-6 pt-4 pb-24 md:pb-8'
+            : 'px-3 sm:px-6 pt-4 pb-8'
         }`}
       >
+        {activeTab === 'menu' && (
+          <MainMenuView
+            hasActiveGame={inActiveMatch}
+            activeMovesCount={liveState.history.length}
+            activeTurn={liveState.turn}
+            activeModeLabel={
+              playMode === 'bot'
+                ? 'Vs. motor'
+                : playMode === 'local'
+                  ? '2 jugadores'
+                  : 'Análisis'
+            }
+            activeBoardDims={`${liveState.rows}×${liveState.cols}`}
+            solvedPuzzlesCount={solvedPuzzles.length}
+            savedGamesCount={savedGames.length}
+            canUseLiveAnalysis={canUseLiveAnalysis}
+            onSelectDestination={(tab) => switchTab(tab)}
+            onContinueGame={() => switchTab('play')}
+            onNewGame={() => {
+              startNewStandardGame(undefined, 'bot');
+              setActiveTab('play');
+            }}
+            onOpenQuiz={() => setShowQuizModal(true)}
+          />
+        )}
+
         {isPlayOrAnalysis && (
           <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-1.5 sm:gap-2 lg:gap-6 overflow-hidden">
             {/* LEFT / TOP COLUMN: Mode Bar + Board + Playback */}
@@ -1989,27 +2398,38 @@ function AppContent() {
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] text-neutral-500 font-mono tabular-nums truncate">
                           {analysisSnap
-                            ? `Prof. ${analysisSnap.depth} · ${analysisSnap.nps.toLocaleString()} n/s`
+                            ? `Prof. ${analysisSnap.depth} · ${analysisSnap.nps.toLocaleString()} n/s${analysisSource === 'api' ? ' · API' : analysisSource === 'local' ? ' · Local' : ''}`
                             : 'Motor en pausa'}
                         </span>
-                        <button
-                          onClick={() => setAnalysisRunning((r) => !r)}
-                          className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
-                            analysisRunning
-                              ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30'
-                              : 'bg-emerald-700 hover:bg-emerald-800 text-white'
-                          }`}
-                        >
-                          {analysisRunning ? (
-                            <>
-                              <Pause className="w-3 h-3" /> Pausar
-                            </>
-                          ) : (
-                            <>
-                              <Play className="w-3 h-3" /> Analizar
-                            </>
-                          )}
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleRequestApiCommentary(Boolean(currentApiCommentary))}
+                            disabled={apiCommentaryLoading}
+                            className="min-h-[28px] px-2 rounded-md border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 disabled:opacity-60 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition-colors"
+                          >
+                            <MessageSquareText className="w-3 h-3 shrink-0" />
+                            <span>{currentApiCommentary ? 'Nuevo' : 'Comentar'}</span>
+                          </button>
+                          <button
+                            onClick={() => setAnalysisRunning((r) => !r)}
+                            className={`min-h-[28px] px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                              analysisRunning
+                                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30'
+                                : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                            }`}
+                          >
+                            {analysisRunning ? (
+                              <>
+                                <Pause className="w-3 h-3" /> Pausar
+                              </>
+                            ) : (
+                              <>
+                                <Play className="w-3 h-3" /> Analizar
+                              </>
+                            )}
+                          </button>
+                        </div>
                       </div>
 
                       {(currentOpening.name || bookCandidates.length > 0) && (
@@ -2072,6 +2492,15 @@ function AppContent() {
                           Pulsa «Analizar» para ver las 3 mejores variantes en tiempo real y la flecha recomendada sobre el tablero.
                         </p>
                       )}
+
+                      <ApiCommentaryCard
+                        commentary={currentApiCommentary}
+                        loading={apiCommentaryLoading}
+                        error={apiCommentaryError}
+                        fromKv={Boolean(currentApiCommentaryEntry?.fromKv)}
+                        onRetry={() => handleRequestApiCommentary(true)}
+                        compact
+                      />
                     </div>
 
                     <div className="sm:col-span-5 lg:col-span-1 space-y-1.5 lg:space-y-2.5 min-w-0 lg:pt-3 lg:border-t lg:border-black/8 lg:dark:border-white/8">
@@ -2199,8 +2628,11 @@ function AppContent() {
                               >
                                 {wMove?.san}
                                 {wCls && wCls !== 'buena' && (
-                                  <span className={`ml-0.5 text-[9px] ${CLASSIFICATION_META[wCls].colorClass}`}>
-                                    {CLASSIFICATION_META[wCls].symbol}
+                                  <span
+                                    className={`inline-flex items-center align-middle ml-0.5 ${CLASSIFICATION_META[wCls].colorClass}`}
+                                    title={CLASSIFICATION_META[wCls].label}
+                                  >
+                                    <ClassificationIconSvg classification={wCls} className="w-3 h-3" />
                                   </span>
                                 )}
                               </button>
@@ -2215,8 +2647,11 @@ function AppContent() {
                                 >
                                   {bMove.san}
                                   {bCls && bCls !== 'buena' && (
-                                    <span className={`ml-0.5 text-[9px] ${CLASSIFICATION_META[bCls].colorClass}`}>
-                                      {CLASSIFICATION_META[bCls].symbol}
+                                    <span
+                                      className={`inline-flex items-center align-middle ml-0.5 ${CLASSIFICATION_META[bCls].colorClass}`}
+                                      title={CLASSIFICATION_META[bCls].label}
+                                    >
+                                      <ClassificationIconSvg classification={bCls} className="w-3 h-3" />
                                     </span>
                                   )}
                                 </button>
@@ -2307,22 +2742,32 @@ function AppContent() {
 
                 {dockTab === 'puzzles' && (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
                       <span className="font-semibold">
                         Entrenamiento táctico ({solvedPuzzles.length}/{TACTICAL_PUZZLES.length})
                       </span>
-                      {activePuzzleId && (
+                      <div className="flex items-center gap-1.5">
                         <button
-                          onClick={() => {
-                            const idx = TACTICAL_PUZZLES.findIndex((p) => p.id === activePuzzleId);
-                            const next = TACTICAL_PUZZLES[(idx + 1) % TACTICAL_PUZZLES.length];
-                            loadTacticalPuzzle(next.id);
-                          }}
-                          className="px-2 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-medium"
+                          type="button"
+                          onClick={() => setShowQuizModal(true)}
+                          className="px-2 py-1 rounded-md border border-emerald-600/35 bg-emerald-600/10 hover:bg-emerald-600/20 text-emerald-800 dark:text-emerald-300 text-[11px] font-medium inline-flex items-center gap-1"
                         >
-                          Siguiente
+                          <Sparkles className="w-3 h-3" />
+                          Quiz
                         </button>
-                      )}
+                        {activePuzzleId && (
+                          <button
+                            onClick={() => {
+                              const idx = TACTICAL_PUZZLES.findIndex((p) => p.id === activePuzzleId);
+                              const next = TACTICAL_PUZZLES[(idx + 1) % TACTICAL_PUZZLES.length];
+                              loadTacticalPuzzle(next.id);
+                            }}
+                            className="px-2 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-medium"
+                          >
+                            Siguiente
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {activePuzzleId && puzzleHintVisible && (
                       <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-900 dark:text-emerald-200">
@@ -2573,30 +3018,6 @@ function AppContent() {
         )}
       </main>
 
-      {/* Mobile Bottom Navigation Bar (normal flex child on locked viewport screens so zero overlap) */}
-      <nav
-        aria-label="Navegación móvil"
-        className={`md:hidden ${
-          mobileFocusMode ? 'hidden' : isLockedViewport ? 'shrink-0' : 'fixed bottom-0 left-0 right-0'
-        } z-40 bg-[#f6f5f2]/95 dark:bg-[#121417]/95 backdrop-blur-md border-t border-black/10 dark:border-white/10 grid grid-cols-6 pb-safe`}
-      >
-        {navItems.map(({ id, mobileLabel, Icon }) => {
-          const active = activeTab === id;
-          return (
-            <button
-              key={id}
-              onClick={() => switchTab(id)}
-              className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors px-0.5 ${
-                active ? 'text-emerald-700 dark:text-emerald-400' : 'text-neutral-500 dark:text-neutral-400'
-              }`}
-            >
-              <Icon className="w-4.5 h-4.5" />
-              <span className="truncate max-w-full">{mobileLabel}</span>
-            </button>
-          );
-        })}
-      </nav>
-
       {/* Offline Connectivity Indicator */}
       <OfflineIndicator />
 
@@ -2606,7 +3027,9 @@ function AppContent() {
           <div className="bg-white dark:bg-[#1a1d21] border-2 border-amber-500/80 rounded-2xl p-6 max-w-md w-full shadow-2xl space-y-4">
             <div className="flex items-start justify-between">
               <div className="flex items-center gap-3">
-                <span className="text-3xl">📜</span>
+                <span className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <ScrollDocumentSvg className="w-6 h-6" />
+                </span>
                 <div>
                   <h3 className="text-sm font-bold tracking-wide uppercase text-amber-700 dark:text-amber-400">
                     Acta Arbitral Extraordinaria
@@ -2649,18 +3072,40 @@ function AppContent() {
                   setShowBribeModal(false);
                   soundEngine.playMeme('victory', 0.8);
                 }}
-                className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white shadow-md transition-all active:scale-95"
+                className="w-full py-2.5 px-4 rounded-xl font-bold text-xs bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-white shadow-md transition-all active:scale-95 flex items-center justify-center gap-2"
               >
-                Aceptar la justa e incuestionable victoria 🏆
+                <span>Aceptar la justa e incuestionable victoria</span>
+                <TrophySvg className="w-4 h-4 shrink-0" />
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* Quiz Generator Modal */}
+      {showQuizModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <QuizGeneratorView
+            settings={settings}
+            onClose={() => setShowQuizModal(false)}
+            onOpenFenOnBoard={(fen) => {
+              try {
+                const parsed = parseFen(fen, 8, 8);
+                startNewStandardGame(parsed, 'analysis');
+                setActiveTab('analysis');
+                setShowQuizModal(false);
+                showToast('Posición del quiz cargada en el tablero.');
+              } catch {
+                showToast('No se pudo cargar esa posición.');
+              }
+            }}
+          />
+        </div>
+      )}
+
       {/* Quiet Toast Notification */}
       {toast && (
-        <div className="fixed bottom-20 md:bottom-6 right-4 z-50 px-4 py-2.5 rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 text-xs font-medium shadow-lg">
+        <div className="fixed bottom-4 md:bottom-6 right-4 z-50 px-4 py-2.5 rounded-lg bg-neutral-900 dark:bg-neutral-100 text-white dark:text-neutral-900 text-xs font-medium shadow-lg">
           {toast}
         </div>
       )}

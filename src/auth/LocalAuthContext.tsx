@@ -1,8 +1,28 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { VisualSettings } from '../chess/types.ts';
 import type { CloudSavedGame, UserStats } from '../firebase/FirebaseContext.tsx';
 import { sanitizeUserStats, sanitizeVisualSettings } from '../firebase/FirebaseContext.tsx';
 import { apiUrl, isJsonResponse } from '../utils/serverUrl.ts';
+
+const AUTH_TOKEN_STORAGE_KEY = 'ajedrez_infinito_auth_token_v1';
+
+function readStoredAuthToken(): string | null {
+  try {
+    const t = localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return t && t.trim().length >= 16 ? t.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAuthToken(token: string | null) {
+  try {
+    if (token) localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+    else localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export interface LocalAccountUser {
   id: string;
@@ -27,6 +47,8 @@ interface LocalAuthContextValue {
   saveLocalAccountGame: (game: Omit<CloudSavedGame, 'ownerId' | 'syncedToCloud'>) => Promise<void>;
   deleteLocalAccountGame: (gameId: string) => Promise<void>;
   recordLocalAccountOutcome: (outcome: 'win' | 'loss' | 'draw', isMultiplayer: boolean) => Promise<void>;
+  saveLocalAccountProgress: (progress: Record<string, unknown>) => Promise<void>;
+  loadLocalAccountProgress: () => Promise<Record<string, unknown> | null>;
 }
 
 const LocalAuthContext = createContext<LocalAuthContextValue | null>(null);
@@ -65,11 +87,44 @@ function normalizeServerUser(raw: Record<string, unknown>): LocalAccountUser {
 
 export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [localUser, setLocalUser] = useState<LocalAccountUser | null>(null);
-  const [localToken, setLocalToken] = useState<string | null>(null);
+  const [localToken, setLocalToken] = useState<string | null>(() => readStoredAuthToken());
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
   const clearLocalError = useCallback(() => setLocalError(null), []);
+
+  // Automatically restore KV-backed session on mount when a saved token exists
+  useEffect(() => {
+    const initialToken = readStoredAuthToken();
+    if (!initialToken) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(apiUrl('/api/auth/me'), {
+          headers: { Authorization: `Bearer ${initialToken}` },
+        });
+        if (cancelled) return;
+        if (res.status === 401 || res.status === 403) {
+          writeStoredAuthToken(null);
+          setLocalToken(null);
+          setLocalUser(null);
+          return;
+        }
+        if (res.ok && isJsonResponse(res)) {
+          const data = (await res.json()) as { user?: Record<string, unknown> };
+          if (data?.user && !cancelled) {
+            setLocalToken(initialToken);
+            setLocalUser(normalizeServerUser(data.user));
+          }
+        }
+      } catch {
+        // Keep token for next online attempt
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loginLocal = useCallback(async (username: string, password: string): Promise<boolean> => {
     setLocalLoading(true);
@@ -107,7 +162,9 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
         return false;
       }
-      setLocalToken(String(data.token));
+      const tok = String(data.token);
+      writeStoredAuthToken(tok);
+      setLocalToken(tok);
       setLocalUser(normalizeServerUser(data.user as Record<string, unknown>));
       return true;
     } catch (err) {
@@ -156,7 +213,9 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           );
           return false;
         }
-        setLocalToken(String(data.token));
+        const tok = String(data.token);
+        writeStoredAuthToken(tok);
+        setLocalToken(tok);
         setLocalUser(normalizeServerUser(data.user as Record<string, unknown>));
         return true;
       } catch (err) {
@@ -172,6 +231,7 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const logoutLocal = useCallback(async () => {
     const tok = localToken;
+    writeStoredAuthToken(null);
     setLocalToken(null);
     setLocalUser(null);
     if (!tok) return;
@@ -313,6 +373,41 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [localToken],
   );
 
+  const saveLocalAccountProgress = useCallback(
+    async (progress: Record<string, unknown>) => {
+      if (!localToken) return;
+      try {
+        await fetch(apiUrl('/api/auth/progress'), {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localToken}`,
+          },
+          body: JSON.stringify(progress),
+        });
+      } catch {
+        // ignore transient sync error
+      }
+    },
+    [localToken],
+  );
+
+  const loadLocalAccountProgress = useCallback(async (): Promise<Record<string, unknown> | null> => {
+    if (!localToken) return null;
+    try {
+      const res = await fetch(apiUrl('/api/auth/progress'), {
+        headers: { Authorization: `Bearer ${localToken}` },
+      });
+      if (res.ok && isJsonResponse(res)) {
+        const data = (await res.json()) as { progress?: Record<string, unknown> | null };
+        return data?.progress ?? null;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }, [localToken]);
+
   return (
     <LocalAuthContext.Provider
       value={{
@@ -328,6 +423,8 @@ export const LocalAuthProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         saveLocalAccountGame,
         deleteLocalAccountGame,
         recordLocalAccountOutcome,
+        saveLocalAccountProgress,
+        loadLocalAccountProgress,
       }}
     >
       {children}

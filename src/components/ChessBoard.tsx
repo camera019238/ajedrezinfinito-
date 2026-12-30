@@ -2,11 +2,13 @@ import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FILES, findKing, getLegalMoves, isKingInCheck } from '../chess/engine.ts';
 import type {
+  AnimationStyleId,
   Arrow,
   Color,
   Coord,
   GameState,
   Move,
+  MoveClassification,
   Piece,
   PieceSetId,
   PieceType,
@@ -15,6 +17,7 @@ import type {
 } from '../chess/types.ts';
 import { BOARD_THEMES } from '../chess/types.ts';
 import { ChessPiece } from './ChessPiece.tsx';
+import { ClassificationIconSvg, PanicFaceSvg } from './SymbolIcons.tsx';
 
 interface SlidingGhostProps {
   piece: Piece;
@@ -25,6 +28,7 @@ interface SlidingGhostProps {
   rows: number;
   cols: number;
   durationMs: number;
+  styleId: AnimationStyleId;
   pieceSet: PieceSetId;
 }
 
@@ -37,26 +41,84 @@ const SlidingGhost: React.FC<SlidingGhostProps> = ({
   rows,
   cols,
   durationMs,
+  styleId,
   pieceSet,
 }) => {
   const elRef = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
     const el = elRef.current;
-    if (!el || typeof el.animate !== 'function') return;
-    const fromTransform = `translate3d(${fromDc * 100}%, ${fromDr * 100}%, 0)`;
-    const toTransform = `translate3d(${toDc * 100}%, ${toDr * 100}%, 0)`;
-    const anim = el.animate(
-      [
-        { transform: fromTransform },
-        { transform: toTransform },
-      ],
-      {
-        duration: Math.max(40, durationMs),
-        easing: 'cubic-bezier(0.18, 0.88, 0.25, 1)',
-        fill: 'forwards',
-      },
-    );
+    if (!el || typeof el.animate !== 'function' || styleId === 'none') return;
+    const fromX = fromDc * 100;
+    const fromY = fromDr * 100;
+    const toX = toDc * 100;
+    const toY = toDr * 100;
+    const midX = (fromX + toX) / 2;
+    const midY = (fromY + toY) / 2;
+
+    let keyframes: Keyframe[];
+    let easing = 'cubic-bezier(0.18, 0.88, 0.25, 1)';
+    let duration = Math.max(40, durationMs);
+
+    switch (styleId) {
+      case 'snappy':
+        duration = Math.max(35, Math.round(durationMs * 0.65));
+        easing = 'cubic-bezier(0.2, 0.95, 0.3, 1)';
+        keyframes = [
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0)` },
+          { transform: `translate3d(${toX}%, ${toY}%, 0)` },
+        ];
+        break;
+      case 'arc':
+        easing = 'cubic-bezier(0.25, 0.8, 0.3, 1)';
+        keyframes = [
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0) scale(1)`, offset: 0 },
+          { transform: `translate3d(${midX}%, ${midY - 26}%, 0) scale(1.22)`, offset: 0.48 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) scale(1)`, offset: 1 },
+        ];
+        break;
+      case 'spring':
+        duration = Math.max(120, Math.round(durationMs * 1.2));
+        easing = 'cubic-bezier(0.22, 1, 0.36, 1)';
+        keyframes = [
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0) scale(0.95)`, offset: 0 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) scale(1.14)`, offset: 0.65 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) scale(0.96)`, offset: 0.84 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) scale(1)`, offset: 1 },
+        ];
+        break;
+      case 'fade':
+        easing = 'cubic-bezier(0.4, 0, 0.2, 1)';
+        keyframes = [
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0) scale(1)`, opacity: 0.95, offset: 0 },
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0) scale(0.55)`, opacity: 0, offset: 0.42 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) scale(1.18)`, opacity: 0.2, offset: 0.52 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) scale(1)`, opacity: 1, offset: 1 },
+        ];
+        break;
+      case 'flip':
+        duration = Math.max(110, Math.round(durationMs * 1.15));
+        easing = 'cubic-bezier(0.25, 0.85, 0.35, 1)';
+        keyframes = [
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0) perspective(360px) rotateY(0deg) scale(1)`, offset: 0 },
+          { transform: `translate3d(${midX}%, ${midY - 10}%, 0) perspective(360px) rotateY(180deg) scale(1.16)`, offset: 0.5 },
+          { transform: `translate3d(${toX}%, ${toY}%, 0) perspective(360px) rotateY(360deg) scale(1)`, offset: 1 },
+        ];
+        break;
+      case 'smooth':
+      default:
+        keyframes = [
+          { transform: `translate3d(${fromX}%, ${fromY}%, 0)` },
+          { transform: `translate3d(${toX}%, ${toY}%, 0)` },
+        ];
+        break;
+    }
+
+    const anim = el.animate(keyframes, {
+      duration,
+      easing,
+      fill: 'forwards',
+    });
     return () => {
       try {
         anim.cancel();
@@ -64,7 +126,7 @@ const SlidingGhost: React.FC<SlidingGhostProps> = ({
         // ignore
       }
     };
-  }, [fromDr, fromDc, toDr, toDc, durationMs]);
+  }, [fromDr, fromDc, toDr, toDc, durationMs, styleId]);
 
   return (
     <div
@@ -100,7 +162,7 @@ interface ChessBoardProps {
   drawMode?: boolean;
   evalCp?: number;
   evalMate?: number | null;
-  moveBadge?: { coord: Coord; symbol: string; bg: string; title?: string } | null;
+  moveBadge?: { coord: Coord; symbol: string; bg: string; title?: string; classification?: MoveClassification } | null;
   secretHint?: {
     from: Coord;
     to: Coord;
@@ -301,7 +363,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       }, Math.max(160, animMs + 200));
     }
 
-    if (animMs <= 0 || prefersReduced) {
+    const animStyle: AnimationStyleId = settings.animationStyle || 'smooth';
+    if (animMs <= 0 || animStyle === 'none' || prefersReduced) {
       setSlidingPieces([]);
       setFadingCapture(null);
       return;
@@ -409,8 +472,17 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     slideTimerRef.current = setTimeout(() => {
       setSlidingPieces([]);
       setFadingCapture(null);
-    }, animMs + 20);
-  }, [state.board, state.history, rows, cols, editorMode, settings.animationMs, settings.showCaptureBurst]);
+    }, Math.round(animMs * (settings.animationStyle === 'spring' || settings.animationStyle === 'flip' ? 1.25 : 1)) + 30);
+  }, [
+    state.board,
+    state.history,
+    rows,
+    cols,
+    editorMode,
+    settings.animationMs,
+    settings.animationStyle,
+    settings.showCaptureBurst,
+  ]);
 
   const theme = useMemo(() => {
     if (settings.boardTheme === 'custom') {
@@ -423,7 +495,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         coordDark: settings.customLightSquare,
       };
     }
-    return BOARD_THEMES[settings.boardTheme];
+    return BOARD_THEMES[settings.boardTheme] ?? BOARD_THEMES.emerald;
   }, [settings]);
 
   const allLegal = useMemo(() => {
@@ -993,10 +1065,18 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   {moveBadge && moveBadge.coord.r === r && moveBadge.coord.c === c && (
                     <div
                       title={moveBadge.title}
-                      className="absolute -top-0.5 -right-0.5 z-35 min-w-[18px] h-[18px] sm:min-w-[22px] sm:h-[22px] px-1 rounded-full flex items-center justify-center text-[9px] sm:text-[11px] font-bold text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none"
+                      className="absolute -top-0.5 -right-0.5 z-35 min-w-[18px] h-[18px] sm:min-w-[22px] sm:h-[22px] px-0.5 rounded-full flex items-center justify-center text-[9px] sm:text-[11px] font-bold text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none"
                       style={{ backgroundColor: moveBadge.bg }}
                     >
-                      {moveBadge.symbol}
+                      {moveBadge.classification ? (
+                        <ClassificationIconSvg
+                          classification={moveBadge.classification}
+                          className="w-3 h-3 sm:w-3.5 sm:h-3.5"
+                          inverted
+                        />
+                      ) : (
+                        moveBadge.symbol
+                      )}
                     </div>
                   )}
                 </div>
@@ -1015,7 +1095,15 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 transform: `translate3d(${(flipped ? cols - 1 - fadingCapture.at.c : fadingCapture.at.c) * 100}%, ${(flipped ? rows - 1 - fadingCapture.at.r : fadingCapture.at.r) * 100}%, 0)`,
               }}
             >
-              <div className="w-[86%] h-[86%] anim-captured-fade">
+              <div
+                className={`w-[86%] h-[86%] ${
+                  settings.animationStyle === 'flip'
+                    ? 'anim-captured-spin'
+                    : settings.animationStyle === 'spring' || settings.animationStyle === 'arc'
+                      ? 'anim-captured-pop'
+                      : 'anim-captured-fade'
+                }`}
+              >
                 <ChessPiece
                   type={fadingCapture.piece.type}
                   color={fadingCapture.piece.color}
@@ -1037,6 +1125,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               rows={rows}
               cols={cols}
               durationMs={settings.animationMs}
+              styleId={settings.animationStyle || 'smooth'}
               pieceSet={settings.pieceSet}
             />
           ))}
@@ -1196,7 +1285,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 }}
               >
                 <div className="bg-white/95 dark:bg-neutral-900/95 border-2 border-amber-500/80 text-neutral-900 dark:text-neutral-100 text-[11px] font-black px-2.5 py-1 rounded-2xl shadow-2xl max-w-[200px] text-center leading-tight flex items-center gap-1.5 animate-bounce backdrop-blur-md">
-                  <span>😰</span>
+                  <PanicFaceSvg className="w-4 h-4 shrink-0" />
                   <span>{rivalPanicText}</span>
                 </div>
                 <div className="w-2.5 h-2.5 bg-white/95 dark:bg-neutral-900/95 border-r-2 border-b-2 border-amber-500/80 rotate-45 mx-auto -mt-1.5" />

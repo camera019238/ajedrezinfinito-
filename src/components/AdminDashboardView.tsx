@@ -16,6 +16,28 @@ import type { AdminSecretPerks, SecretHintDepth, SecretHintStyle, VisualSettings
 import { DEFAULT_ADMIN_PERKS } from '../chess/types.ts';
 import { apiUrl, isJsonResponse } from '../utils/serverUrl.ts';
 import type { WsPacketLog } from './MultiplayerView.tsx';
+import {
+  AirhornSvg,
+  BoltSvg,
+  BombSvg,
+  BonkHammerSvg,
+  ConfettiSvg,
+  CrosshairLaserSvg,
+  CrownAlchemySvg,
+  DiscoBallSvg,
+  ExplosionSvg,
+  FanfareSvg,
+  HourglassSvg,
+  InfinityTurnSvg,
+  MaskSvg,
+  ParachuteSvg,
+  PortalSvg,
+  RocketPawnSvg,
+  ScalesSvg,
+  SparkleSvg,
+  SpeakerSvg,
+  ThoughtPanicSvg,
+} from './SymbolIcons.tsx';
 
 interface AdminDashboardViewProps {
   settings: VisualSettings;
@@ -1039,7 +1061,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold flex items-center gap-2 text-amber-700 dark:text-amber-300">
-                  <span>💥</span>
+                  <ExplosionSvg className="w-4 h-4 shrink-0" />
                   <span>Poderes Absurdos & Destrucción ("Gilipolleces de Admin")</span>
                 </h3>
                 <p className="text-xs text-neutral-500 mt-0.5">
@@ -1056,7 +1078,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-orange-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-orange-700 dark:text-orange-400">
-                    <span>💣</span>
+                    <BombSvg className="w-4 h-4 shrink-0" />
                     <span>Peón Nuclear (C4 Táctico)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1075,7 +1097,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-red-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-red-700 dark:text-red-400">
-                    <span>🎯</span>
+                    <CrosshairLaserSvg className="w-4 h-4 shrink-0" />
                     <span>Francotirador Láser Orbital</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1094,7 +1116,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-yellow-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-yellow-800 dark:text-yellow-400">
-                    <span>👑</span>
+                    <CrownAlchemySvg className="w-4 h-4 shrink-0" />
                     <span>Alquimia Divina (Clic Derecho = Dama)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1113,7 +1135,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-purple-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-purple-700 dark:text-purple-400">
-                    <span>🌀</span>
+                    <PortalSvg className="w-4 h-4 shrink-0" />
                     <span>Rey Cuántico (Teletransporte)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1135,7 +1157,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-semibold flex items-center gap-2 text-purple-700 dark:text-purple-300">
-                  <span>🎭</span>
+                  <MaskSvg className="w-4 h-4 shrink-0" />
                   <span>Guerra Psicológica & Caos Cósmico</span>
                 </h3>
                 <p className="text-xs text-neutral-500 mt-0.5">
@@ -1149,7 +1171,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-amber-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
-                    <span>⏳</span>
+                    <HourglassSvg className="w-4 h-4 shrink-0" />
                     <span>Za Warudo (Parálisis Temporal)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1168,7 +1190,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-emerald-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
-                    <span>⚖️</span>
+                    <ScalesSvg className="w-4 h-4 shrink-0" />
                     <span>Soborno a la FIDE (Victoria Legal)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1187,7 +1209,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-pink-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-pink-700 dark:text-pink-400">
-                    <span>📯</span>
+                    <AirhornSvg className="w-4 h-4 shrink-0" />
                     <span>Efectos de Sonido Meme MLG</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1206,7 +1228,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-blue-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-blue-700 dark:text-blue-400">
-                    <span>💭</span>
+                    <ThoughtPanicSvg className="w-4 h-4 shrink-0" />
                     <span>Bocadillos de Pánico del Rival</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1225,7 +1247,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-teal-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-teal-700 dark:text-teal-400">
-                    <span>🪂</span>
+                    <ParachuteSvg className="w-4 h-4 shrink-0" />
                     <span>Despliegue Aéreo de Refuerzos</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1244,7 +1266,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-indigo-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-indigo-700 dark:text-indigo-400">
-                    <span>♾️</span>
+                    <InfinityTurnSvg className="w-4 h-4 shrink-0" />
                     <span>Turno Infinito (Sin ceder turno)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1263,7 +1285,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-amber-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-amber-700 dark:text-amber-400">
-                    <span>🚀</span>
+                    <RocketPawnSvg className="w-4 h-4 shrink-0" />
                     <span>Peones Turbo (Auto-Dama instantánea)</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1282,7 +1304,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-fuchsia-500/40 cursor-pointer transition-colors">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-fuchsia-700 dark:text-fuchsia-400">
-                    <span>🪩</span>
+                    <DiscoBallSvg className="w-4 h-4 shrink-0" />
                     <span>Modo Discoteca / Neón CRT</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1301,7 +1323,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <label className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-black/10 dark:border-white/10 hover:border-emerald-500/40 cursor-pointer transition-colors md:col-span-2">
                 <div>
                   <div className="font-semibold flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
-                    <span>🎉</span>
+                    <ConfettiSvg className="w-4 h-4 shrink-0" />
                     <span>Lluvia de Confeti en Capturas y Jaques</span>
                   </div>
                   <div className="text-[11px] text-neutral-500 mt-0.5">
@@ -1320,26 +1342,27 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             {/* Audio Meme Sound Tester */}
             <div className="pt-3 border-t border-black/8 dark:border-white/8 space-y-2">
               <div className="text-xs font-medium text-neutral-600 dark:text-neutral-400 flex items-center gap-1.5">
-                <span>🔊</span>
+                <SpeakerSvg className="w-4 h-4 shrink-0" />
                 <span>Probar efectos de sonido sintetizados:</span>
               </div>
               <div className="flex flex-wrap gap-2">
                 {[
-                  { id: 'airhorn', label: '📯 Bocina MLG' },
-                  { id: 'bonk', label: '🔨 ¡BONK!' },
-                  { id: 'boom', label: '💥 808 Boom' },
-                  { id: 'laser', label: '⚡ Láser Zap' },
-                  { id: 'teleport', label: '🌀 Teletransporte' },
-                  { id: 'magic', label: '✨ Alquimia' },
-                  { id: 'victory', label: '🎺 Fanfarria' },
-                ].map((s) => (
+                  { id: 'airhorn', label: 'Bocina MLG', Icon: AirhornSvg },
+                  { id: 'bonk', label: '¡BONK!', Icon: BonkHammerSvg },
+                  { id: 'boom', label: '808 Boom', Icon: ExplosionSvg },
+                  { id: 'laser', label: 'Láser Zap', Icon: BoltSvg },
+                  { id: 'teleport', label: 'Teletransporte', Icon: PortalSvg },
+                  { id: 'magic', label: 'Alquimia', Icon: SparkleSvg },
+                  { id: 'victory', label: 'Fanfarria', Icon: FanfareSvg },
+                ].map(({ id, label, Icon }) => (
                   <button
-                    key={s.id}
+                    key={id}
                     type="button"
-                    onClick={() => soundEngine.playMeme(s.id as any, 0.85)}
-                    className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-black/10 dark:border-white/10 transition-colors shadow-sm active:scale-95"
+                    onClick={() => soundEngine.playMeme(id as any, 0.85)}
+                    className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-neutral-100 dark:bg-neutral-800 hover:bg-neutral-200 dark:hover:bg-neutral-700 border border-black/10 dark:border-white/10 transition-colors shadow-sm active:scale-95 inline-flex items-center gap-1.5"
                   >
-                    {s.label}
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{label}</span>
                   </button>
                 ))}
               </div>

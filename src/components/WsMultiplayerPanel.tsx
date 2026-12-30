@@ -98,11 +98,22 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
 }) => {
   const { localUser, saveLocalAccountGame, recordLocalAccountOutcome } = useLocalAuth();
   const wsRef = useRef<WebSocket | null>(null);
-  const playerTokenRef = useRef<string>(
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+  const mpPrefs = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('ajedrez_infinito_mp_prefs_v1');
+      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }, []);
+  const initialPlayerToken = useMemo(() => {
+    const saved = typeof mpPrefs.playerToken === 'string' ? mpPrefs.playerToken : '';
+    if (saved.length >= 8) return saved;
+    return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID()
-      : `p_${Date.now()}_${Math.random().toString(36).slice(2, 14)}`,
-  );
+      : `p_${Date.now()}_${Math.random().toString(36).slice(2, 14)}`;
+  }, [mpPrefs.playerToken]);
+  const playerTokenRef = useRef<string>(initialPlayerToken);
   const mpSecretEngineRef = useRef<AnalysisEngine>(new AnalysisEngine());
   const [mpSecretHint, setMpSecretHint] = useState<{ from: Coord; to: Coord; evalText: string } | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
@@ -111,27 +122,85 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
   const [busyAction, setBusyAction] = useState(false);
   const [onlineCount, setOnlineCount] = useState(1);
   const [lobbyRooms, setLobbyRooms] = useState<RoomSummary[]>([]);
-  const [playerName, setPlayerName] = useState('Jugador');
+  const [playerName, setPlayerName] = useState(() =>
+    typeof mpPrefs.playerName === 'string' && mpPrefs.playerName ? mpPrefs.playerName : 'Jugador',
+  );
   const [roomName, setRoomName] = useState('');
   const [joinCode, setJoinCode] = useState('');
-  const [selectedTimeId, setSelectedTimeId] = useState('5+3');
-  const [selectedPresetId, setSelectedPresetId] = useState('standard');
-  const [customFen, setCustomFen] = useState('');
-  const [customRows, setCustomRows] = useState(8);
-  const [customCols, setCustomCols] = useState(8);
-  const [preferColor, setPreferColor] = useState<'random' | 'w' | 'b'>('random');
-  const [isPublic, setIsPublic] = useState(true);
+  const [selectedTimeId, setSelectedTimeId] = useState(() =>
+    typeof mpPrefs.selectedTimeId === 'string' ? mpPrefs.selectedTimeId : '5+3',
+  );
+  const [selectedPresetId, setSelectedPresetId] = useState(() =>
+    typeof mpPrefs.selectedPresetId === 'string' ? mpPrefs.selectedPresetId : 'standard',
+  );
+  const [customFen, setCustomFen] = useState(() =>
+    typeof mpPrefs.customFen === 'string' ? mpPrefs.customFen : '',
+  );
+  const [customRows, setCustomRows] = useState(() =>
+    typeof mpPrefs.customRows === 'number' ? mpPrefs.customRows : 8,
+  );
+  const [customCols, setCustomCols] = useState(() =>
+    typeof mpPrefs.customCols === 'number' ? mpPrefs.customCols : 8,
+  );
+  const [preferColor, setPreferColor] = useState<'random' | 'w' | 'b'>(() =>
+    mpPrefs.preferColor === 'w' || mpPrefs.preferColor === 'b' ? mpPrefs.preferColor : 'random',
+  );
+  const [isPublic, setIsPublic] = useState(() =>
+    typeof mpPrefs.isPublic === 'boolean' ? mpPrefs.isPublic : true,
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [activeRoom, setActiveRoom] = useState<ActiveRoomPayload | null>(null);
   const [myRole, setMyRole] = useState<Color | 'spectator'>('spectator');
   const [chatText, setChatText] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
-  const [mpSecretFilter, setMpSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>('none');
+  const [mpSecretFilter, setMpSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>(() =>
+    mpPrefs.mpSecretFilter === 'matrix' ||
+    mpPrefs.mpSecretFilter === 'disco' ||
+    mpPrefs.mpSecretFilter === 'retro'
+      ? mpPrefs.mpSecretFilter
+      : 'none',
+  );
   const [mpShakeKey, setMpShakeKey] = useState(0);
   const [mpConfettiKey, setMpConfettiKey] = useState<number | null>(null);
-  const [mpFlippedOverride, setMpFlippedOverride] = useState(false);
+  const [mpFlippedOverride, setMpFlippedOverride] = useState(() =>
+    typeof mpPrefs.mpFlippedOverride === 'boolean' ? mpPrefs.mpFlippedOverride : false,
+  );
   const [clockTick, setClockTick] = useState(0);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'ajedrez_infinito_mp_prefs_v1',
+        JSON.stringify({
+          playerToken: playerTokenRef.current,
+          playerName,
+          selectedTimeId,
+          selectedPresetId,
+          customFen,
+          customRows,
+          customCols,
+          preferColor,
+          isPublic,
+          mpSecretFilter,
+          mpFlippedOverride,
+        }),
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }, [
+    playerName,
+    selectedTimeId,
+    selectedPresetId,
+    customFen,
+    customRows,
+    customCols,
+    preferColor,
+    isPublic,
+    mpSecretFilter,
+    mpFlippedOverride,
+  ]);
   const roomRef = useRef<ActiveRoomPayload | null>(null);
   const syncedAtRef = useRef<number>(Date.now());
   const chatEndRef = useRef<HTMLDivElement | null>(null);

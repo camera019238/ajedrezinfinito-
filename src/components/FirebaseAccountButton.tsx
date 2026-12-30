@@ -4,7 +4,11 @@ import { createPortal } from 'react-dom';
 import { useLocalAuth } from '../auth/LocalAuthContext.tsx';
 import { useFirebase } from '../firebase/FirebaseContext.tsx';
 
-export const FirebaseAccountButton: React.FC = () => {
+interface FirebaseAccountButtonProps {
+  prominent?: boolean;
+}
+
+export const FirebaseAccountButton: React.FC<FirebaseAccountButtonProps> = ({ prominent = false }) => {
   const { authReady, user, profile, signingIn, authError, signInWithGoogle, signOutUser } = useFirebase();
   const {
     localUser,
@@ -76,18 +80,22 @@ export const FirebaseAccountButton: React.FC = () => {
             clearLocalError();
             setModalOpen(true);
           }}
-          className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-black/15 dark:border-white/15 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          className={
+            prominent
+              ? 'min-h-[36px] px-3 py-1.5 rounded-lg border border-emerald-700/35 bg-emerald-700/10 hover:bg-emerald-700/15 dark:border-emerald-500/35 dark:bg-emerald-500/15 dark:hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors'
+              : 'min-h-[34px] px-2.5 py-1.5 rounded-lg border border-emerald-700/30 bg-emerald-700/[0.08] hover:bg-emerald-700/15 dark:border-emerald-500/30 dark:bg-emerald-500/12 dark:hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors'
+          }
           title="Iniciar sesión (cuenta independiente o Google Firebase)"
         >
-          <LogIn className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-          <span>Entrar</span>
+          <LogIn className="w-3.5 h-3.5 shrink-0" />
+          <span>{prominent ? 'Iniciar sesión' : 'Entrar'}</span>
         </button>
       ) : (
         <div className="relative" ref={menuRef}>
           <button
             type="button"
             onClick={() => setMenuOpen((o) => !o)}
-            className="min-h-[34px] px-2 py-1 rounded-lg border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+            className="min-h-[34px] px-2.5 py-1 rounded-lg border border-black/12 dark:border-white/12 bg-black/[0.02] dark:bg-white/[0.03] hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
             aria-expanded={menuOpen}
             aria-label="Cuenta"
           >
@@ -103,7 +111,7 @@ export const FirebaseAccountButton: React.FC = () => {
                 {shortName.charAt(0).toUpperCase()}
               </span>
             )}
-            <span className="hidden sm:inline max-w-[96px] truncate">{shortName}</span>
+            <span className={`${prominent ? 'inline' : 'hidden sm:inline'} max-w-[96px] truncate`}>{shortName}</span>
           </button>
 
           {menuOpen && (

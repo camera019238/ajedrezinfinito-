@@ -5,7 +5,14 @@ import {
   parseFen,
   stateToFen,
 } from '../../src/chess/engine.ts';
+import { AnalysisEngine } from '../../src/chess/analysis.ts';
 import type { Color, GameState, PieceType } from '../../src/chess/types.ts';
+import {
+  CommentaryError,
+  buildCommentaryCacheKey,
+  generateChessCommentary,
+  type ChessCommentaryRequest,
+} from '../../server/geminiCommentary.ts';
 
 // Cloudflare Pages Functions Environment Interface
 export interface Env {
@@ -16,6 +23,7 @@ export interface Env {
   };
   ADMIN_PASSWORD?: string;
   CHESS_ADMIN_PASSWORD?: string;
+  GEMINI_API_KEY?: string;
 }
 
 export interface PagesContext {
@@ -314,6 +322,137 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }, 200, origin);
     }
 
+    // 1b. POST /api/analyze (server-side analysis API)
+    if (path === 'analyze' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const fen = typeof body.fen === 'string' ? body.fen.trim() : '';
+      const rows = Math.max(4, Math.min(16, Number(body.rows) || 8));
+      const cols = Math.max(4, Math.min(16, Number(body.cols) || 8));
+      const isLargeBoard = rows * cols > 64;
+      const depth = Math.max(1, Math.min(isLargeBoard ? 4 : 6, Number(body.depth) || 2));
+      const multiPv = Math.max(1, Math.min(5, Number(body.multiPv) || 3));
+      const maxNodes = Math.max(1000, Math.min(35000, Number(body.maxNodes) || (isLargeBoard ? 6000 : 14000)));
+      const maxMs = Math.max(20, Math.min(250, Number(body.maxMs) || (isLargeBoard ? 70 : 110)));
+      const includeCommentary = Boolean(body.includeCommentary);
+
+      if (!fen || fen.length > 1000) {
+        return jsonResponse({ error: 'FEN inválido.' }, 400, origin);
+      }
+
+      const state = parseFen(fen, rows, cols);
+      const engine = new AnalysisEngine();
+      engine.startSession();
+      const snapshot = engine.analyzeDepth(state, depth, multiPv, maxNodes, maxMs);
+
+      if (!includeCommentary) {
+        return jsonResponse({ ok: true, source: 'api', snapshot }, 200, origin);
+      }
+
+      const topLine = snapshot.lines[0];
+      const commentaryReq: ChessCommentaryRequest = {
+        fen,
+        rows,
+        cols,
+        lastMoveSan: typeof body.lastMoveSan === 'string' ? body.lastMoveSan : undefined,
+        openingName: typeof body.openingName === 'string' ? body.openingName : undefined,
+        evalCp: snapshot.evalCp,
+        mate: snapshot.mate,
+        pvSan: topLine ? topLine.pvSan : undefined,
+        mode: 'position',
+      };
+      try {
+        const cacheKey = await buildCommentaryCacheKey(commentaryReq);
+        const force = Boolean(body.force);
+        if (!force) {
+          const cached = await kvGet<{ commentary: unknown; model?: string }>(env, cacheKey);
+          if (cached?.commentary) {
+            return jsonResponse(
+              {
+                ok: true,
+                source: 'api',
+                snapshot,
+                commentary: cached.commentary,
+                commentaryModel: cached.model,
+                commentaryCached: true,
+                storage: 'kv',
+              },
+              200,
+              origin,
+            );
+          }
+        }
+        const result = await generateChessCommentary(env.GEMINI_API_KEY, commentaryReq);
+        await kvPut(env, cacheKey, { commentary: result.commentary, model: result.model, savedAt: Date.now() }, 30 * 24 * 3600);
+        return jsonResponse(
+          {
+            ok: true,
+            source: 'api',
+            snapshot,
+            commentary: result.commentary,
+            commentaryModel: result.model,
+            commentaryCached: false,
+            storage: 'kv',
+          },
+          200,
+          origin,
+        );
+      } catch (cErr) {
+        return jsonResponse(
+          {
+            ok: true,
+            source: 'api',
+            snapshot,
+            commentaryError:
+              cErr instanceof Error ? cErr.message : 'No se pudo generar el comentario.',
+          },
+          200,
+          origin,
+        );
+      }
+    }
+
+    // 1c. POST /api/analyze/commentary (AI-generated chess commentary cached in CHESS_KV)
+    if (path === 'analyze/commentary' && request.method === 'POST') {
+      const body = (await request.json().catch(() => ({}))) as ChessCommentaryRequest;
+      const fen = typeof body.fen === 'string' ? body.fen.trim() : '';
+      if (!fen || fen.length > 1000) {
+        return jsonResponse({ error: 'FEN inválido.' }, 400, origin);
+      }
+      try {
+        const reqData: ChessCommentaryRequest = { ...body, fen };
+        const cacheKey = await buildCommentaryCacheKey(reqData);
+        if (!body.force) {
+          const cached = await kvGet<{ commentary: unknown; model?: string; source?: string }>(env, cacheKey);
+          if (cached?.commentary) {
+            return jsonResponse(
+              {
+                ok: true,
+                commentary: cached.commentary,
+                model: cached.model,
+                source: cached.source || 'gemini-api',
+                cached: true,
+                storage: 'kv',
+              },
+              200,
+              origin,
+            );
+          }
+        }
+        const result = await generateChessCommentary(env.GEMINI_API_KEY, reqData);
+        await kvPut(env, cacheKey, { ...result, savedAt: Date.now() }, 30 * 24 * 3600);
+        return jsonResponse({ ok: true, ...result, cached: false, storage: 'kv' }, 200, origin);
+      } catch (err) {
+        if (err instanceof CommentaryError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status, origin);
+        }
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'No se pudo generar el comentario.' },
+          500,
+          origin,
+        );
+      }
+    }
+
     // 2. Auth: POST /api/auth/register
     if (path === 'auth/register' && request.method === 'POST') {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
@@ -502,6 +641,28 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       user.updatedAt = new Date().toISOString();
       await kvPut(env, `user:${user.id}`, user);
       return jsonResponse({ ok: true, stats: user.stats }, 200, origin);
+    }
+
+    // 9b. Auth: GET/PUT /api/auth/progress (stored in CHESS_KV)
+    if (path === 'auth/progress' && request.method === 'GET') {
+      const user = await getAuthUser(request, env);
+      if (!user) return jsonResponse({ error: 'No autorizado' }, 401, origin);
+      const progress = await kvGet<Record<string, unknown>>(env, `user_progress:${user.id}`);
+      return jsonResponse({ ok: true, progress: progress || null, storage: 'kv' }, 200, origin);
+    }
+
+    if (path === 'auth/progress' && request.method === 'PUT') {
+      const user = await getAuthUser(request, env);
+      if (!user) return jsonResponse({ error: 'No autorizado' }, 401, origin);
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const payload = {
+        solvedPuzzles: Array.isArray(body.solvedPuzzles) ? body.solvedPuzzles.slice(0, 200) : undefined,
+        quizHistory: Array.isArray(body.quizHistory) ? body.quizHistory.slice(0, 50) : undefined,
+        session: body.session && typeof body.session === 'object' ? body.session : undefined,
+        updatedAt: Date.now(),
+      };
+      await kvPut(env, `user_progress:${user.id}`, payload);
+      return jsonResponse({ ok: true, storage: 'kv', updatedAt: payload.updatedAt }, 200, origin);
     }
 
     // 10. Rooms: GET /api/rooms

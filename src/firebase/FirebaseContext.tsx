@@ -88,6 +88,11 @@ export function sanitizeVisualSettings(input?: Partial<VisualSettings> | null): 
     showBestMoveArrow: Boolean(s.showBestMoveArrow),
     autoQueen: Boolean(s.autoQueen),
     animationMs: Math.round(Math.max(0, Math.min(600, Number(s.animationMs) || 0))),
+    animationStyle: (['smooth', 'snappy', 'arc', 'spring', 'fade', 'flip', 'none'] as const).includes(
+      s.animationStyle as any,
+    )
+      ? s.animationStyle
+      : 'smooth',
     boardRadius: Math.round(Math.max(0, Math.min(20, Number(s.boardRadius) || 0))),
     flipOnTurnLocal: Boolean(s.flipOnTurnLocal),
   };

@@ -42,6 +42,8 @@
     color: var(--text-primary);
     min-height: 100%;
     overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
   }
 
   h1,
@@ -53,6 +55,24 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Prevent iOS Safari auto-zoom on input focus (triggered when font-size < 16px) */
+@media (hover: none) and (pointer: coarse), (max-width: 767px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="file"]):not([type="hidden"]),
+  textarea,
+  select,
+  [contenteditable="true"] {
+    font-size: 16px !important;
+  }
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
 }
 
 /* Custom subtle scrollbars */
@@ -181,14 +201,50 @@
   box-shadow: 0 0 0 2px rgba(180, 130, 70, 0.35), 0 10px 30px rgba(0, 0, 0, 0.22);
 }
 
+@keyframes capturedSpin {
+  0% {
+    transform: scale(1) rotate(0deg);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(0.15) rotate(220deg);
+    opacity: 0;
+  }
+}
+
+@keyframes capturedPop {
+  0% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  35% {
+    transform: scale(1.25);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(0.2);
+    opacity: 0;
+  }
+}
+
 .anim-confetti-piece {
   animation: secretConfettiFly 950ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-captured-spin {
+  animation: capturedSpin var(--chess-anim-ms, 240ms) cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.anim-captured-pop {
+  animation: capturedPop var(--chess-anim-ms, 240ms) cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .anim-check-pulse,
   .anim-capture-burst,
   .anim-captured-fade,
+  .anim-captured-spin,
+  .anim-captured-pop,
   .anim-piece-pop,
   .anim-board-shake,
   .board-secret-disco,

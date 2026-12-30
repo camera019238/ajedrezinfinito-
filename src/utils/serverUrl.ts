@@ -1,6 +1,7 @@
-const RAW_SERVER_URL = String(import.meta.env.VITE_SERVER_URL || '')
+const CANDIDATE_SERVER_URL = String(import.meta.env.VITE_SERVER_URL || '')
   .trim()
   .replace(/\/+$/, '');
+const RAW_SERVER_URL = /^https?:\/\//i.test(CANDIDATE_SERVER_URL) ? CANDIDATE_SERVER_URL : '';
 
 export const HAS_EXTERNAL_SERVER = Boolean(RAW_SERVER_URL);
 
