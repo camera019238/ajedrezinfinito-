@@ -935,11 +935,28 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               const fileLabel = vrIdx === rows - 1 ? FILES[c] : null;
               const rankLabel = vcIdx === 0 ? String(rows - r) : null;
 
+              const isWinnerKingSquare =
+                showCheckmateKingBadges &&
+                checkmateWinnerColor !== null &&
+                piece?.type === 'k' &&
+                piece.color === checkmateWinnerColor;
+              const isMatedKingSquare =
+                showCheckmateKingBadges &&
+                checkmateWinnerColor !== null &&
+                piece?.type === 'k' &&
+                piece.color !== checkmateWinnerColor;
+
               return (
                 <div
                   key={`${r}-${c}`}
                   className={`relative flex items-center justify-center ${
-                    isChecked ? 'anim-check-pulse' : ''
+                    isChecked
+                      ? 'anim-check-pulse'
+                      : isWinnerKingSquare
+                        ? 'anim-victory-king-glow'
+                        : isMatedKingSquare
+                          ? 'anim-defeat-king-pulse'
+                          : ''
                   } ${editorMode ? 'cursor-crosshair' : 'cursor-pointer'}`}
                   style={{
                     backgroundColor: isLight ? theme.light : theme.dark,
@@ -1129,18 +1146,26 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                     if (showCheckmateKingBadges && checkmateWinnerColor) {
                       const isWinnerKing = piece.color === checkmateWinnerColor;
                       return (
-                        <div
-                          title={isWinnerKing ? 'Victoria por jaque mate' : 'Jaque mate'}
-                          className={`absolute ${cornerPos} z-35 w-[16px] h-[16px] sm:w-[20px] sm:h-[20px] rounded-full flex items-center justify-center text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none ${
-                            isWinnerKing ? 'bg-emerald-600' : 'bg-red-600'
-                          }`}
-                        >
-                          {isWinnerKing ? (
-                            <Crown className="w-2.5 h-2.5 sm:w-3 sm:h-3" strokeWidth={2.5} />
-                          ) : (
-                            <span className="text-[10px] sm:text-[12px] font-black leading-none">#</span>
+                        <>
+                          {isWinnerKing && (
+                            <span
+                              key={`kwave-${state.history.length}`}
+                              className="absolute inset-0 rounded-full border-2 border-amber-300/90 anim-victory-shockwave pointer-events-none z-20"
+                            />
                           )}
-                        </div>
+                          <div
+                            title={isWinnerKing ? 'Victoria por jaque mate' : 'Jaque mate'}
+                            className={`absolute ${cornerPos} z-35 w-[16px] h-[16px] sm:w-[20px] sm:h-[20px] rounded-full flex items-center justify-center text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none ${
+                              isWinnerKing ? 'bg-emerald-600' : 'bg-red-600'
+                            }`}
+                          >
+                            {isWinnerKing ? (
+                              <Crown className="w-2.5 h-2.5 sm:w-3 sm:h-3" strokeWidth={2.5} />
+                            ) : (
+                              <span className="text-[10px] sm:text-[12px] font-black leading-none">#</span>
+                            )}
+                          </div>
+                        </>
                       );
                     }
                     return (

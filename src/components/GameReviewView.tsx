@@ -29,11 +29,17 @@ import {
 } from '../chess/analysis.ts';
 import { ClassificationIconSvg } from './SymbolIcons.tsx';
 import {
+  downloadAinf,
+  exportAinf,
+  parseAinf,
+} from '../chess/ainf.ts';
+import {
   cloneGameState,
   exportAnnotatedPgn,
   importPgn,
   makeMove,
   parseFen,
+  replaySanMoves,
 } from '../chess/engine.ts';
 import type {
   Arrow,
@@ -183,6 +189,83 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
   }, [report, viewPly]);
 
   const batchReportRef = useRef<GameReviewReport | null>(null);
+  const ratingAbortRef = useRef<AbortController | null>(null);
+  const [aiRating, setAiRating] = useState<{
+    whiteElo: number;
+    blackElo: number;
+    summary: string;
+    model?: string;
+    cached?: boolean;
+  } | null>(null);
+  const [aiRatingLoading, setAiRatingLoading] = useState(false);
+  const [aiRatingError, setAiRatingError] = useState<string | null>(null);
+  const [ainfAnalyzing, setAinfAnalyzing] = useState(false);
+  const [ainfSummary, setAinfSummary] = useState<{
+    overallSummary: string;
+    strengths: string[];
+    weaknesses: string[];
+    model?: string;
+    cached?: boolean;
+  } | null>(null);
+
+  const handleRequestAiRating = useCallback(async (force = false) => {
+    if (!report || report.moves.length === 0) return;
+    ratingAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    ratingAbortRef.current = ctrl;
+    setAiRatingLoading(true);
+    setAiRatingError(null);
+    try {
+      const sample = report.moves
+        .slice(0, 36)
+        .map((m) => (m.turn === 'w' ? `${m.moveNumber}.${m.san}` : m.san))
+        .join(' ');
+      const res = await fetch(apiUrl('/api/analyze/rating'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          force,
+          whiteAccuracy: report.whiteAccuracy,
+          blackAccuracy: report.blackAccuracy,
+          whiteAcpl: report.whiteAcpl,
+          blackAcpl: report.blackAcpl,
+          whiteMaxLoss: report.whiteMaxLoss,
+          blackMaxLoss: report.blackMaxLoss,
+          totalMoves: report.moves.length,
+          openingName: report.openingName,
+          counts: report.counts,
+          movesSample: sample,
+        }),
+        signal: ctrl.signal,
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        rating?: { whiteElo: number; blackElo: number; summary: string };
+        model?: string;
+        cached?: boolean;
+        error?: string;
+      };
+      if (ctrl.signal.aborted) return;
+      if (!res.ok || !json.rating) {
+        setAiRatingError(json.error || 'No se pudo obtener el Elo de la API.');
+        return;
+      }
+      setAiRating({
+        whiteElo: json.rating.whiteElo,
+        blackElo: json.rating.blackElo,
+        summary: json.rating.summary,
+        model: json.model,
+        cached: json.cached,
+      });
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      setAiRatingError(err instanceof Error ? err.message : 'Error de red al calcular el Elo.');
+    } finally {
+      if (ratingAbortRef.current === ctrl) {
+        setAiRatingLoading(false);
+      }
+    }
+  }, [report]);
 
   const handleRequestAllCommentary = useCallback(async (force = false) => {
     if (!report || report.moves.length === 0) return;
@@ -303,14 +386,19 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     if (batchReportRef.current === report) return;
     batchReportRef.current = report;
     batchAbortRef.current?.abort();
+    ratingAbortRef.current?.abort();
     setApiCommentsByPly({});
     setApiCommentError(null);
     setBatchProgress(null);
     setBatchOverlayDismissed(false);
+    setAiRating(null);
+    setAiRatingError(null);
+    setAinfSummary(null);
     if (report && report.moves.length > 0) {
       void handleRequestAllCommentary(false);
+      void handleRequestAiRating(false);
     }
-  }, [report, handleRequestAllCommentary]);
+  }, [report, handleRequestAllCommentary, handleRequestAiRating]);
 
   const apiCommentsRef = useRef(apiCommentsByPly);
   useEffect(() => {
@@ -519,6 +607,47 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
       setImportError('Pega un texto PGN con jugadas válidas.');
       return;
     }
+    if (trimmed.includes('[API_JSON]') || trimmed.startsWith('AINF/') || trimmed.startsWith('# Ajedrez Infinito')) {
+      const ainfParsed = parseAinf(trimmed);
+      if (!ainfParsed.payload) {
+        setImportError(ainfParsed.error || 'El archivo .ainf no es válido.');
+        return;
+      }
+      const p = ainfParsed.payload;
+      const sanMoves = p.moves.map((m) => m.san).join(' ');
+      const replayed = replaySanMoves(p.initialFen, p.board.rows, p.board.cols, sanMoves);
+      const loadedComments: Record<number, { data: ApiCommentaryData; fromKv: boolean }> = {};
+      for (const m of p.moves) {
+        if (m.aiHeadline || m.aiComment) {
+          loadedComments[m.ply] = {
+            data: {
+              headline: m.aiHeadline || 'Análisis IA',
+              comment: m.aiComment || '',
+              plan: m.aiPlan || '',
+              tone: 'neutral',
+            },
+            fromKv: true,
+          };
+        }
+      }
+      setShowImport(false);
+      setPgnInput('');
+      onLoadGame(replayed.initialState, replayed.finalState, true);
+      if (Object.keys(loadedComments).length > 0) {
+        setApiCommentsByPly(loadedComments);
+      }
+      if (p.meta.whiteEloAi && p.meta.blackEloAi) {
+        setAiRating({
+          whiteElo: p.meta.whiteEloAi,
+          blackElo: p.meta.blackEloAi,
+          summary: p.meta.eloSummaryAi || 'Cargado desde archivo .ainf',
+          cached: true,
+        });
+      }
+      onToast(`Archivo .ainf cargado (${replayed.finalState.history.length} jugadas).`);
+      return;
+    }
+
     const parsed = importPgn(trimmed);
     if (parsed.finalState.history.length === 0) {
       setImportError(parsed.error || 'No se pudo cargar la partida.');
@@ -529,6 +658,102 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
     onLoadGame(parsed.initialState, parsed.finalState, true);
     if (parsed.error) onToast(parsed.error);
     else onToast(`PGN cargado (${parsed.finalState.history.length} jugadas).`);
+  };
+
+  const buildCurrentAinfText = useCallback(() => {
+    return exportAinf({
+      initialState,
+      liveState,
+      report,
+      aiCommentsByPly: apiCommentsByPly,
+      aiRating,
+    });
+  }, [initialState, liveState, report, apiCommentsByPly, aiRating]);
+
+  const handleExportAinf = (ext: 'ainf' | 'txt') => {
+    const content = buildCurrentAinfText();
+    downloadAinf(content, ext, `partida-ajedrez-${Date.now()}`);
+    onToast(`Archivo .${ext} descargado (listo para analizar con IA).`);
+  };
+
+  const handleAnalyzeAinfWithGemini = async () => {
+    if (liveState.history.length === 0) {
+      onToast('No hay jugadas para analizar.');
+      return;
+    }
+    setAinfAnalyzing(true);
+    setApiCommentError(null);
+    try {
+      const ainfText = buildCurrentAinfText();
+      const res = await fetch(apiUrl('/api/analyze/ainf'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ainf: ainfText }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        analysis?: {
+          whiteElo: number;
+          blackElo: number;
+          overallSummary: string;
+          strengths: string[];
+          weaknesses: string[];
+          moveAnalyses: Array<{
+            ply: number;
+            headline: string;
+            comment: string;
+            plan: string;
+            tone: ApiCommentaryData['tone'];
+          }>;
+        };
+        model?: string;
+        cached?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !json.analysis) {
+        setApiCommentError(json.error || 'No se pudo analizar el archivo .ainf con Gemini.');
+        onToast(json.error || 'Error al analizar .ainf con IA.');
+        return;
+      }
+      const nextComments: Record<number, { data: ApiCommentaryData; fromKv: boolean }> = {};
+      for (const m of json.analysis.moveAnalyses) {
+        nextComments[m.ply] = {
+          data: {
+            headline: m.headline,
+            comment: m.comment,
+            plan: m.plan,
+            tone: m.tone,
+          },
+          fromKv: Boolean(json.cached),
+        };
+      }
+      if (Object.keys(nextComments).length > 0) {
+        setApiCommentsByPly((prev) => ({ ...prev, ...nextComments }));
+      }
+      setAiRating({
+        whiteElo: json.analysis.whiteElo,
+        blackElo: json.analysis.blackElo,
+        summary: json.analysis.overallSummary,
+        model: json.model,
+        cached: json.cached,
+      });
+      setAinfSummary({
+        overallSummary: json.analysis.overallSummary,
+        strengths: json.analysis.strengths,
+        weaknesses: json.analysis.weaknesses,
+        model: json.model,
+        cached: json.cached,
+      });
+      onToast(
+        `Análisis .ainf completado con IA (${json.analysis.moveAnalyses.length} jugadas).`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error de red al analizar .ainf.';
+      setApiCommentError(msg);
+      onToast(msg);
+    } finally {
+      setAinfAnalyzing(false);
+    }
   };
 
   const handleExportAnnotated = () => {
@@ -788,14 +1013,44 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
           </button>
 
           {report && (
-            <button
-              onClick={handleExportAnnotated}
-              className="min-h-[30px] px-2 rounded-lg border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
-              title="Descargar PGN anotado"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Exportar</span>
-            </button>
+            <>
+              <button
+                onClick={handleExportAnnotated}
+                className="min-h-[30px] px-2 rounded-lg border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+                title="Descargar PGN anotado"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">PGN</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportAinf('ainf')}
+                className="min-h-[30px] px-2 rounded-lg border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+                title="Descargar archivo .ainf detallado (formato para análisis IA)"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>.ainf</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportAinf('txt')}
+                className="min-h-[30px] px-2 rounded-lg border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+                title="Descargar informe .ainf como archivo de texto (.txt)"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">.txt</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAnalyzeAinfWithGemini()}
+                disabled={ainfAnalyzing}
+                className="min-h-[30px] px-2.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+                title="Enviar el formato .ainf completo a la API de Gemini para analizar todos los movimientos"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{ainfAnalyzing ? 'Analizando…' : 'IA .ainf'}</span>
+              </button>
+            </>
           )}
 
           {reviewing ? (
@@ -1163,7 +1418,11 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                           {report.whiteAccuracy.toFixed(1)}%
                         </div>
                         <div className="text-[10px] font-mono text-neutral-500">
-                          ~{report.whiteEloEstimate} Elo · ACPL {report.whiteAcpl}
+                          {aiRating
+                            ? `~${aiRating.whiteElo} Elo IA · ACPL ${report.whiteAcpl}`
+                            : aiRatingLoading
+                              ? `Elo IA… · ACPL ${report.whiteAcpl}`
+                              : `Sin Elo IA · ACPL ${report.whiteAcpl}`}
                         </div>
                       </div>
                       <div className="p-2.5 rounded-lg bg-black/3 dark:bg-white/4">
@@ -1172,7 +1431,11 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                           {report.blackAccuracy.toFixed(1)}%
                         </div>
                         <div className="text-[10px] font-mono text-neutral-500">
-                          ~{report.blackEloEstimate} Elo · ACPL {report.blackAcpl}
+                          {aiRating
+                            ? `~${aiRating.blackElo} Elo IA · ACPL ${report.blackAcpl}`
+                            : aiRatingLoading
+                              ? `Elo IA… · ACPL ${report.blackAcpl}`
+                              : `Sin Elo IA · ACPL ${report.blackAcpl}`}
                         </div>
                       </div>
                       <div className="col-span-2 flex flex-col gap-2">
@@ -1586,16 +1849,60 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                           <div className="p-2 rounded bg-black/3 dark:bg-white/4">
                             <div className="text-[10px] text-neutral-500">Blancas · ACPL {report.whiteAcpl}</div>
                             <div className="font-mono text-sm font-semibold tabular-nums">
-                              {report.whiteAccuracy.toFixed(1)}% · ~{report.whiteEloEstimate}
+                              {report.whiteAccuracy.toFixed(1)}% ·{' '}
+                              {aiRating
+                                ? `~${aiRating.whiteElo} IA`
+                                : aiRatingLoading
+                                  ? 'IA…'
+                                  : '—'}
                             </div>
                           </div>
                           <div className="p-2 rounded bg-black/3 dark:bg-white/4">
                             <div className="text-[10px] text-neutral-500">Negras · ACPL {report.blackAcpl}</div>
                             <div className="font-mono text-sm font-semibold tabular-nums">
-                              {report.blackAccuracy.toFixed(1)}% · ~{report.blackEloEstimate}
+                              {report.blackAccuracy.toFixed(1)}% ·{' '}
+                              {aiRating
+                                ? `~${aiRating.blackElo} IA`
+                                : aiRatingLoading
+                                  ? 'IA…'
+                                  : '—'}
                             </div>
                           </div>
                         </div>
+                        {ainfSummary && (
+                          <div className="rounded-md border border-emerald-600/25 bg-emerald-500/8 p-2 space-y-1 text-[10px]">
+                            <div className="font-semibold text-emerald-800 dark:text-emerald-300">
+                              Informe .ainf (Gemini API)
+                            </div>
+                            <p className="text-neutral-700 dark:text-neutral-300 leading-relaxed">
+                              {ainfSummary.overallSummary}
+                            </p>
+                            {ainfSummary.strengths.length > 0 && (
+                              <div className="text-emerald-700 dark:text-emerald-400">
+                                <strong>Puntos fuertes:</strong> {ainfSummary.strengths.join(' · ')}
+                              </div>
+                            )}
+                            {ainfSummary.weaknesses.length > 0 && (
+                              <div className="text-amber-700 dark:text-amber-400">
+                                <strong>A mejorar:</strong> {ainfSummary.weaknesses.join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {!ainfSummary && aiRating?.summary && (
+                          <div className="text-[10px] text-emerald-800 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-600/20 rounded-md px-2 py-1">
+                            {aiRating.summary}
+                          </div>
+                        )}
+                        {!aiRating && aiRatingError && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRequestAiRating(true)}
+                            className="w-full text-left text-[10px] text-rose-700 dark:text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-md px-2 py-1 hover:bg-rose-500/15"
+                          >
+                            Reintentar Elo IA: {aiRatingError}
+                          </button>
+                        )}
                         <div className="divide-y divide-black/8 dark:divide-white/8">
                           {(['apertura', 'mediojuego', 'final'] as GamePhase[]).map((ph) => {
                             const ps = report.phases[ph];
@@ -1626,7 +1933,7 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4">
           <div className="w-full max-w-lg bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 rounded-xl p-5 shadow-2xl space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">Importar partida en formato PGN</h2>
+              <h2 className="text-sm font-semibold">Importar partida (PGN, .ainf o .txt)</h2>
               <button
                 onClick={() => {
                   setShowImport(false);
@@ -1638,11 +1945,27 @@ export const GameReviewView: React.FC<GameReviewViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-black/12 dark:border-white/12 hover:bg-black/5 dark:hover:bg-white/5 text-xs font-medium cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              <span>Cargar archivo .ainf / .txt / .pgn</span>
+              <input
+                type="file"
+                accept=".ainf,.txt,.pgn,text/plain"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const txt = await file.text();
+                  setPgnInput(txt);
+                  setImportError(null);
+                }}
+              />
+            </label>
             <textarea
               value={pgnInput}
               onChange={(e) => setPgnInput(e.target.value)}
               rows={5}
-              placeholder="Pega aquí las jugadas PGN (por ejemplo: 1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 ...)"
+              placeholder="Pega aquí un texto PGN o el contenido completo de un archivo .ainf…"
               className="w-full rounded-lg border border-black/12 dark:border-white/12 bg-[#f9f8f6] dark:bg-[#121417] p-3 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-600/40"
             />
             {importError && <p className="text-xs text-red-600 dark:text-red-400">{importError}</p>}

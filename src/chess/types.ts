@@ -152,8 +152,8 @@ export interface GameReviewReport {
   blackAccuracy: number;
   whiteAcpl: number;
   blackAcpl: number;
-  whiteEloEstimate: number;
-  blackEloEstimate: number;
+  whiteEloEstimate: number | null;
+  blackEloEstimate: number | null;
   whiteMaxLoss: number;
   blackMaxLoss: number;
   counts: {

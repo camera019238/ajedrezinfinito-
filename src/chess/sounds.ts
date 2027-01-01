@@ -8,6 +8,7 @@ export type SoundEvent =
   | 'promote'
   | 'gameStart'
   | 'gameEnd'
+  | 'victoryFanfare'
   | 'illegal'
   | 'tick'
   | 'notify';
@@ -38,6 +39,22 @@ class ChessSoundEngine {
     const gainMaster = ctx.createGain();
     gainMaster.gain.value = Math.max(0, Math.min(1, volume)) * 0.45;
     gainMaster.connect(ctx.destination);
+
+    if (event === 'victoryFanfare') {
+      const notes = [
+        { f: 523.25, d: 0.14, del: 0 },     // C5
+        { f: 659.25, d: 0.14, del: 0.09 },  // E5
+        { f: 783.99, d: 0.16, del: 0.18 },  // G5
+        { f: 1046.5, d: 0.55, del: 0.28 },  // C6
+      ];
+      notes.forEach((n) => {
+        this.playTone(ctx, gainMaster, pack === 'retro' ? 'square' : 'triangle', n.f, n.f, now + n.del, n.d, 0.52);
+        this.playTone(ctx, gainMaster, 'sine', n.f * 1.5, n.f * 1.5, now + n.del + 0.02, n.d * 0.9, 0.16);
+      });
+      this.playTone(ctx, gainMaster, 'sine', 659.25, 659.25, now + 0.28, 0.58, 0.28);
+      this.playTone(ctx, gainMaster, 'sine', 783.99, 783.99, now + 0.28, 0.58, 0.24);
+      return;
+    }
 
     switch (pack) {
       case 'wood':

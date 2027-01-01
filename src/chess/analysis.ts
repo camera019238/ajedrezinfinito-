@@ -862,14 +862,6 @@ function estimateAccuracyFromLoss(cpLoss: number): number {
   return Math.max(5, Math.min(100, 103.1668 * Math.exp(-0.004354 * Math.max(0, cpLoss)) - 3.1669));
 }
 
-function estimateEloFromStats(accuracy: number, acpl: number): number {
-  // Approximate chess.com-style performance estimate from accuracy & ACPL
-  const byAcc = 400 + Math.pow(Math.max(0, accuracy) / 100, 1.85) * 2350;
-  const byAcpl = Math.max(400, 2750 - Math.log2(Math.max(1, acpl + 10)) * 290);
-  const blended = byAcc * 0.6 + byAcpl * 0.4;
-  return Math.max(400, Math.min(2850, Math.round(blended / 10) * 10));
-}
-
 function buildMoveExplanation(params: {
   classification: MoveClassification;
   san: string;
@@ -1187,30 +1179,9 @@ export function reviewSingleMoveDetailed(
         ? 100
         : Math.round(estimateAccuracyFromLoss(cpLoss) * 10) / 10;
 
-  const { explanation, tip } = buildMoveExplanation({
-    classification,
-    san,
-    turn,
-    bestMoveSan,
-    evalBefore,
-    evalAfter,
-    mateBefore,
-    mateAfter,
-    cpLoss,
-    isCapture,
-    isCheck,
-    isCheckmate,
-    isCastling,
-    isPromotion,
-    capturedName,
-    pieceName,
-    leadFlipped,
-    missedMate,
-    allowedMate,
-    legalCount,
-    openingName: bookCheck.opening?.name ?? null,
-    openingEco: bookCheck.opening?.eco ?? null,
-  });
+  // Move analysis prose is provided exclusively by the Gemini API.
+  const explanation = '';
+  const tip: string | null = null;
 
   return {
     ply,
@@ -1410,8 +1381,8 @@ export function buildGameReviewReport(
     blackAccuracy,
     whiteAcpl,
     blackAcpl,
-    whiteEloEstimate: estimateEloFromStats(whiteAccuracy, whiteAcpl),
-    blackEloEstimate: estimateEloFromStats(blackAccuracy, blackAcpl),
+    whiteEloEstimate: null,
+    blackEloEstimate: null,
     whiteMaxLoss: wMaxLoss,
     blackMaxLoss: bMaxLoss,
     counts,

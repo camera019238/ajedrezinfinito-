@@ -17,11 +17,16 @@ import type { Color, GameState, PieceType } from './src/chess/types.ts';
 import {
   COMMENTARY_MODEL,
   CommentaryError,
+  analyzeAinfWithGemini,
+  buildAinfCacheKey,
   buildCommentaryCacheKey,
+  buildRatingCacheKey,
   generateBatchChessCommentary,
   generateChessCommentary,
+  generateGameEloRating,
   type BatchMoveCommentaryInput,
   type ChessCommentaryRequest,
+  type GameEloRatingRequest,
 } from './server/geminiCommentary.ts';
 
 dotenv.config({ path: '.env.local' });
@@ -878,6 +883,107 @@ app.post('/api/analyze/commentary/batch', async (req, res) => {
     }
     res.status(500).json({
       error: err instanceof Error ? err.message : 'No se pudieron generar los comentarios.',
+    });
+  }
+});
+
+// Gemini-only Elo rating estimation endpoint (cached in KV)
+app.post('/api/analyze/rating', async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as Partial<GameEloRatingRequest> & { force?: boolean };
+    const ratingReq: GameEloRatingRequest = {
+      whiteAccuracy: Number(body.whiteAccuracy) || 0,
+      blackAccuracy: Number(body.blackAccuracy) || 0,
+      whiteAcpl: Number(body.whiteAcpl) || 0,
+      blackAcpl: Number(body.blackAcpl) || 0,
+      whiteMaxLoss: Number(body.whiteMaxLoss) || 0,
+      blackMaxLoss: Number(body.blackMaxLoss) || 0,
+      totalMoves: Math.max(1, Number(body.totalMoves) || 1),
+      openingName: typeof body.openingName === 'string' ? body.openingName : null,
+      counts: body.counts && typeof body.counts === 'object' ? body.counts : undefined,
+      movesSample: typeof body.movesSample === 'string' ? body.movesSample : undefined,
+    };
+
+    const cacheKey = await buildRatingCacheKey(ratingReq);
+    if (!body.force) {
+      const cached = kvGet<{ rating: unknown; model?: string }>(cacheKey);
+      if (cached?.rating) {
+        res.json({
+          ok: true,
+          rating: cached.rating,
+          model: cached.model || COMMENTARY_MODEL,
+          source: 'gemini-api',
+          cached: true,
+          storage: 'kv',
+        });
+        return;
+      }
+    }
+
+    const result = await generateGameEloRating(process.env.GEMINI_API_KEY, ratingReq);
+    kvPut(cacheKey, { rating: result.rating, model: result.model, savedAt: Date.now() }, 30 * 24 * 3600);
+    res.json({
+      ok: true,
+      rating: result.rating,
+      model: result.model,
+      source: result.source,
+      cached: false,
+      storage: 'kv',
+    });
+  } catch (err) {
+    if (err instanceof CommentaryError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'No se pudo calcular el Elo con la API.',
+    });
+  }
+});
+
+// Full .ainf file analysis exclusively via Gemini API (cached in KV)
+app.post('/api/analyze/ainf', async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as { ainf?: unknown; force?: boolean };
+    const ainfText = typeof body.ainf === 'string' ? body.ainf : '';
+    if (!ainfText.trim()) {
+      res.status(400).json({ error: 'Se requiere el contenido de texto .ainf.' });
+      return;
+    }
+
+    const cacheKey = await buildAinfCacheKey(ainfText);
+    if (!body.force) {
+      const cached = kvGet<{ analysis: unknown; model?: string }>(cacheKey);
+      if (cached?.analysis) {
+        res.json({
+          ok: true,
+          analysis: cached.analysis,
+          model: cached.model || COMMENTARY_MODEL,
+          source: 'gemini-api',
+          cached: true,
+          storage: 'kv',
+        });
+        return;
+      }
+    }
+
+    const result = await analyzeAinfWithGemini(process.env.GEMINI_API_KEY, ainfText);
+    kvPut(cacheKey, { analysis: result.analysis, model: result.model, savedAt: Date.now() }, 30 * 24 * 3600);
+    res.json({
+      ok: true,
+      analysis: result.analysis,
+      model: result.model,
+      source: result.source,
+      cached: false,
+      storage: 'kv',
+    });
+  } catch (err) {
+    if (err instanceof CommentaryError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'No se pudo analizar el archivo .ainf.',
     });
   }
 });

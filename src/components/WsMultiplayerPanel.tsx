@@ -21,6 +21,7 @@ import type { AdminSecretPerks, Color, Coord, GameState, PieceType, VisualSettin
 import { TIME_CONTROLS } from '../chess/types.ts';
 import { apiUrl, isJsonResponse, wsUrl } from '../utils/serverUrl.ts';
 import { ChessBoard } from './ChessBoard.tsx';
+import { VictoryOverlay } from './VictoryOverlay.tsx';
 import type { WsPacketLog } from './MultiplayerView.tsx';
 
 interface RoomSummary {
@@ -154,6 +155,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
   const [myRole, setMyRole] = useState<Color | 'spectator'>('spectator');
   const [chatText, setChatText] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [victoryDismissed, setVictoryDismissed] = useState(false);
   const [mpSecretFilter, setMpSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>(() =>
     mpPrefs.mpSecretFilter === 'matrix' ||
     mpPrefs.mpSecretFilter === 'disco' ||
@@ -246,6 +248,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
     if (eventType === 'joined' || (eventType === 'rematched' && room.whitePlayer && room.blackPlayer)) {
       lastSoundPlyRef.current = ply;
       lastStatusRef.current = room.state.status;
+      setVictoryDismissed(false);
       if (settings.soundEnabled) soundEngine.play('gameStart', settings.soundPack, settings.soundVolume);
       return;
     }
@@ -258,7 +261,11 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
           room.state.status === 'stalemate' ||
           room.state.status.startsWith('draw')
         ) {
-          soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+          if (room.state.status === 'checkmate' && room.state.winner && myRole !== 'spectator' && room.state.winner === myRole) {
+            soundEngine.play('victoryFanfare', settings.soundPack, settings.soundVolume);
+          } else {
+            soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+          }
         } else if (room.state.status === 'check') {
           soundEngine.play('check', settings.soundPack, settings.soundVolume);
         } else if (last.move.isCastling) {
@@ -888,6 +895,40 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
     })();
 
     return (
+      <>
+      {isGameOver &&
+        !victoryDismissed &&
+        !(Boolean(adminToken && secretPerks?.allowIllegalMoves) && activeRoom.state.status === 'checkmate') && (
+          <VictoryOverlay
+            status={activeRoom.state.status}
+            winner={activeRoom.state.winner}
+            viewerColor={myRole === 'spectator' ? 'both' : myRole}
+            movesCount={activeRoom.state.history.length}
+            materialAdvantage={
+              myRole === 'w'
+                ? captured.advantage
+                : myRole === 'b'
+                  ? -captured.advantage
+                  : captured.advantage
+            }
+            opponentLabel={
+              myRole === 'w'
+                ? activeRoom.blackPlayer?.name
+                : myRole === 'b'
+                  ? activeRoom.whitePlayer?.name
+                  : undefined
+            }
+            soundEnabled={settings.soundEnabled}
+            soundPack={settings.soundPack}
+            soundVolume={settings.soundVolume}
+            pgn={exportPgn(activeRoom.state)}
+            onRematch={() => {
+              setVictoryDismissed(false);
+              void handleRoomAction('room:rematch', 'rematch');
+            }}
+            onClose={() => setVictoryDismissed(true)}
+          />
+        )}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-7 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1131,6 +1172,7 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
           </div>
         </div>
       </div>
+      </>
     );
   }
 

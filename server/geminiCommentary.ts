@@ -495,3 +495,326 @@ export async function generateBatchChessCommentary(
     byPly,
   };
 }
+
+export interface GameEloRatingRequest {
+  whiteAccuracy: number;
+  blackAccuracy: number;
+  whiteAcpl: number;
+  blackAcpl: number;
+  whiteMaxLoss?: number;
+  blackMaxLoss?: number;
+  totalMoves: number;
+  openingName?: string | null;
+  counts?: {
+    w?: Record<string, number>;
+    b?: Record<string, number>;
+  };
+  movesSample?: string;
+}
+
+export interface GameEloRatingResult {
+  whiteElo: number;
+  blackElo: number;
+  summary: string;
+}
+
+export async function buildRatingCacheKey(input: GameEloRatingRequest): Promise<string> {
+  const normalized = JSON.stringify({
+    wAcc: Math.round((Number(input.whiteAccuracy) || 0) * 10) / 10,
+    bAcc: Math.round((Number(input.blackAccuracy) || 0) * 10) / 10,
+    wAcpl: Math.round(Number(input.whiteAcpl) || 0),
+    bAcpl: Math.round(Number(input.blackAcpl) || 0),
+    wMax: Math.round(Number(input.whiteMaxLoss) || 0),
+    bMax: Math.round(Number(input.blackMaxLoss) || 0),
+    n: Math.max(0, Math.round(Number(input.totalMoves) || 0)),
+    counts: input.counts ?? null,
+    sample: (input.movesSample || '').trim().slice(0, 220),
+  });
+  const enc = new TextEncoder().encode(normalized);
+  const digest = await crypto.subtle.digest('SHA-256', enc);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < 16; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `rating:${hex}`;
+}
+
+export async function generateGameEloRating(
+  apiKey: string | undefined,
+  req: GameEloRatingRequest,
+): Promise<{ rating: GameEloRatingResult; model: string; source: 'gemini-api' }> {
+  if (!apiKey || isPlaceholderKey(apiKey)) {
+    throw new CommentaryError(
+      'Falta configurar GEMINI_API_KEY en Settings > Secrets para estimar el Elo con IA.',
+      503,
+      'MISSING_API_KEY',
+    );
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const compactCounts = (side?: Record<string, number>) => {
+    if (!side) return 'N/D';
+    return Object.entries(side)
+      .filter(([, v]) => Number(v) > 0)
+      .map(([k, v]) => `${k}:${v}`)
+      .join(', ') || 'N/D';
+  };
+
+  const lines = [
+    `Jugadas totales: ${Math.max(1, Math.round(Number(req.totalMoves) || 1))}`,
+    req.openingName ? `Apertura: ${sanitizeString(req.openingName, 80)}` : null,
+    `Blancas: precisión=${Number(req.whiteAccuracy || 0).toFixed(1)}%, ACPL=${Math.round(Number(req.whiteAcpl) || 0)}, pérdidaMáx=${Math.round(Number(req.whiteMaxLoss) || 0)}, tipos=[${compactCounts(req.counts?.w)}]`,
+    `Negras: precisión=${Number(req.blackAccuracy || 0).toFixed(1)}%, ACPL=${Math.round(Number(req.blackAcpl) || 0)}, pérdidaMáx=${Math.round(Number(req.blackMaxLoss) || 0)}, tipos=[${compactCounts(req.counts?.b)}]`,
+    req.movesSample ? `Muestra PGN: ${sanitizeString(req.movesSample, 260)}` : null,
+  ].filter(Boolean);
+
+  const systemInstruction =
+    'Eres un árbitro y evaluador FIDE de ajedrez. Estima el rendimiento Elo (entre 350 y 2950, redondeado a múltiplos de 10) de Blancas y Negras según su precisión, ACPL, tipos de jugadas, errores graves y calidad de la partida. Responde SOLO en JSON válido. El campo summary debe ser una frase breve en español (máx 110 caracteres) sin emojis.';
+
+  const { parsed, modelUsed } = await runJsonInteractionWithFallback<{
+    whiteElo?: number;
+    blackElo?: number;
+    summary?: string;
+  }>(ai, {
+    input: lines.join('\n'),
+    systemInstruction,
+    schema: {
+      type: 'object',
+      properties: {
+        whiteElo: { type: 'number' },
+        blackElo: { type: 'number' },
+        summary: { type: 'string' },
+      },
+      required: ['whiteElo', 'blackElo', 'summary'],
+    },
+    emptyMessage: 'La API no devolvió una estimación de Elo.',
+    invalidJsonMessage: 'La estimación de Elo no tuvo un formato válido.',
+  });
+
+  const clampElo = (val: unknown): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(300, Math.min(3000, Math.round(n / 10) * 10));
+  };
+
+  const whiteElo = clampElo(parsed.whiteElo);
+  const blackElo = clampElo(parsed.blackElo);
+  if (whiteElo <= 0 || blackElo <= 0) {
+    throw new CommentaryError('La API devolvió un Elo inválido.', 502, 'INVALID_RATING');
+  }
+
+  return {
+    rating: {
+      whiteElo,
+      blackElo,
+      summary: sanitizeString(parsed.summary, 140) || 'Evaluación de rendimiento generada por IA.',
+    },
+    model: modelUsed,
+    source: 'gemini-api',
+  };
+}
+
+export interface AinfMoveAnalysisItem {
+  ply: number;
+  classification:
+    | 'brillante'
+    | 'excelente'
+    | 'mejor'
+    | 'libro'
+    | 'buena'
+    | 'imprecision'
+    | 'error'
+    | 'grave'
+    | 'unica';
+  headline: string;
+  comment: string;
+  plan: string;
+  tone: 'positive' | 'warning' | 'neutral' | 'critical';
+}
+
+export interface AinfAnalysisResult {
+  whiteElo: number;
+  blackElo: number;
+  overallSummary: string;
+  strengths: string[];
+  weaknesses: string[];
+  moveAnalyses: AinfMoveAnalysisItem[];
+}
+
+export async function buildAinfCacheKey(ainfText: string): Promise<string> {
+  const enc = new TextEncoder().encode((ainfText || '').trim().slice(0, 60000));
+  const digest = await crypto.subtle.digest('SHA-256', enc);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < 16; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `ainf:${hex}`;
+}
+
+export async function analyzeAinfWithGemini(
+  apiKey: string | undefined,
+  ainfText: string,
+): Promise<{ analysis: AinfAnalysisResult; model: string; source: 'gemini-api' }> {
+  if (!apiKey || isPlaceholderKey(apiKey)) {
+    throw new CommentaryError(
+      'Falta configurar GEMINI_API_KEY en Settings > Secrets para analizar archivos .ainf con IA.',
+      503,
+      'MISSING_API_KEY',
+    );
+  }
+  const cleaned = (ainfText || '').trim();
+  if (!cleaned) {
+    throw new CommentaryError('El contenido .ainf está vacío.', 400, 'EMPTY_AINF');
+  }
+
+  // Extract compact summary + moves ledger (skip verbose duplicated JSON if huge)
+  const jsonIdx = cleaned.indexOf('[API_JSON]');
+  const compactLedger = (jsonIdx > 0 ? cleaned.slice(0, jsonIdx) : cleaned).trim().slice(0, 18000);
+
+  const ai = new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+
+  const systemInstruction =
+    'Eres un entrenador Gran Maestro FIDE de ajedrez. Analizas un archivo .ainf (formato detallado de Ajedrez Infinito). Los 6 primeros medios movimientos (ply 1..6) deben clasificarse como "libro" salvo que haya jaque mate. Evalúa el rendimiento Elo REAL (350..2950, múltiplo de 10) de Blancas y Negras y analiza EXCLUSIVAMENTE las jugadas del archivo devolviendo una valoración clara y concisa en español (sin emojis). Clasificaciones válidas: brillante, excelente, mejor, libro, buena, imprecision, error, grave, unica. Responde SOLO en JSON válido.';
+
+  const { parsed, modelUsed } = await runJsonInteractionWithFallback<{
+    whiteElo?: number;
+    blackElo?: number;
+    overallSummary?: string;
+    strengths?: string[];
+    weaknesses?: string[];
+    moveAnalyses?: Array<{
+      ply?: number;
+      classification?: string;
+      headline?: string;
+      comment?: string;
+      plan?: string;
+      tone?: string;
+    }>;
+  }>(ai, {
+    input: compactLedger,
+    systemInstruction,
+    schema: {
+      type: 'object',
+      properties: {
+        whiteElo: { type: 'number' },
+        blackElo: { type: 'number' },
+        overallSummary: { type: 'string' },
+        strengths: { type: 'array', items: { type: 'string' } },
+        weaknesses: { type: 'array', items: { type: 'string' } },
+        moveAnalyses: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              ply: { type: 'number' },
+              classification: {
+                type: 'string',
+                enum: [
+                  'brillante',
+                  'excelente',
+                  'mejor',
+                  'libro',
+                  'buena',
+                  'imprecision',
+                  'error',
+                  'grave',
+                  'unica',
+                ],
+              },
+              headline: { type: 'string' },
+              comment: { type: 'string' },
+              plan: { type: 'string' },
+              tone: {
+                type: 'string',
+                enum: ['positive', 'warning', 'neutral', 'critical'],
+              },
+            },
+            required: ['ply', 'classification', 'headline', 'comment', 'plan', 'tone'],
+          },
+        },
+      },
+      required: ['whiteElo', 'blackElo', 'overallSummary', 'strengths', 'weaknesses', 'moveAnalyses'],
+    },
+    emptyMessage: 'La API no devolvió análisis para el archivo .ainf.',
+    invalidJsonMessage: 'El análisis del archivo .ainf no tuvo un formato válido.',
+  });
+
+  const allowedClasses = new Set<AinfMoveAnalysisItem['classification']>([
+    'brillante',
+    'excelente',
+    'mejor',
+    'libro',
+    'buena',
+    'imprecision',
+    'error',
+    'grave',
+    'unica',
+  ]);
+  const allowedTones = new Set<AinfMoveAnalysisItem['tone']>([
+    'positive',
+    'warning',
+    'neutral',
+    'critical',
+  ]);
+
+  const clampElo = (val: unknown): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(300, Math.min(3000, Math.round(n / 10) * 10));
+  };
+
+  const moveAnalyses: AinfMoveAnalysisItem[] = (parsed.moveAnalyses ?? [])
+    .map((m) => {
+      const ply = Number(m.ply);
+      if (!Number.isFinite(ply) || ply < 1) return null;
+      const cls =
+        typeof m.classification === 'string' &&
+        allowedClasses.has(m.classification as AinfMoveAnalysisItem['classification'])
+          ? (m.classification as AinfMoveAnalysisItem['classification'])
+          : 'buena';
+      const tone =
+        typeof m.tone === 'string' && allowedTones.has(m.tone as AinfMoveAnalysisItem['tone'])
+          ? (m.tone as AinfMoveAnalysisItem['tone'])
+          : 'neutral';
+      return {
+        ply,
+        classification: cls,
+        headline: sanitizeString(m.headline, 64) || 'Análisis IA',
+        comment: sanitizeString(m.comment, 220) || 'Revisa el plan en esta posición.',
+        plan: sanitizeString(m.plan, 130) || 'Coordina tus piezas.',
+        tone,
+      };
+    })
+    .filter((x): x is AinfMoveAnalysisItem => x !== null);
+
+  return {
+    analysis: {
+      whiteElo: clampElo(parsed.whiteElo) || 1200,
+      blackElo: clampElo(parsed.blackElo) || 1200,
+      overallSummary:
+        sanitizeString(parsed.overallSummary, 320) || 'Análisis completo generado por la API de Gemini.',
+      strengths: (parsed.strengths ?? [])
+        .map((s) => sanitizeString(s, 120))
+        .filter(Boolean)
+        .slice(0, 4),
+      weaknesses: (parsed.weaknesses ?? [])
+        .map((s) => sanitizeString(s, 120))
+        .filter(Boolean)
+        .slice(0, 4),
+      moveAnalyses,
+    },
+    model: modelUsed,
+    source: 'gemini-api',
+  };
+}
+
+

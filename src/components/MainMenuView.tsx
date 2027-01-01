@@ -1,6 +1,10 @@
 import {
   ArrowRight,
+  BookOpen,
   ClipboardCheck,
+  Clock,
+  Crosshair,
+  GraduationCap,
   Lightbulb,
   Microscope,
   Play,
@@ -8,6 +12,8 @@ import {
   Shield,
   SlidersHorizontal,
   Swords,
+  Target,
+  Trophy,
   Users,
 } from 'lucide-react';
 import React from 'react';
@@ -16,11 +22,20 @@ import { FirebaseAccountButton } from './FirebaseAccountButton.tsx';
 
 export type MainMenuDestination =
   | 'play'
+  | 'academia'
   | 'review'
   | 'analysis'
   | 'customize'
   | 'multiplayer'
   | 'admin';
+
+export type MainMenuAcademiaSection =
+  | 'openings'
+  | 'endgames'
+  | 'coordinates'
+  | 'vision'
+  | 'clock'
+  | 'achievements';
 
 interface MainMenuViewProps {
   hasActiveGame: boolean;
@@ -32,6 +47,7 @@ interface MainMenuViewProps {
   savedGamesCount: number;
   canUseLiveAnalysis: boolean;
   onSelectDestination: (tab: MainMenuDestination) => void;
+  onOpenAcademiaSection?: (section: MainMenuAcademiaSection) => void;
   onContinueGame: () => void;
   onNewGame: () => void;
   onOpenQuiz: () => void;
@@ -57,6 +73,7 @@ export const MainMenuView: React.FC<MainMenuViewProps> = ({
   savedGamesCount,
   canUseLiveAnalysis,
   onSelectDestination,
+  onOpenAcademiaSection,
   onContinueGame,
   onNewGame,
   onOpenQuiz,
@@ -102,6 +119,14 @@ export const MainMenuView: React.FC<MainMenuViewProps> = ({
       Icon: SlidersHorizontal,
       accentClass: 'group-hover:border-violet-600/50 dark:group-hover:border-violet-500/50',
       iconBgClass: 'bg-violet-700/10 text-violet-700 dark:bg-violet-500/15 dark:text-violet-400',
+    },
+    {
+      id: 'academia',
+      title: 'Academia',
+      description: 'Aperturas, finales contra motor, coordenadas, memoria visual, reloj de mesa y logros.',
+      Icon: GraduationCap,
+      accentClass: 'group-hover:border-teal-600/50 dark:group-hover:border-teal-500/50',
+      iconBgClass: 'bg-teal-700/10 text-teal-700 dark:bg-teal-500/15 dark:text-teal-400',
     },
     {
       id: 'admin',
@@ -239,6 +264,45 @@ export const MainMenuView: React.FC<MainMenuViewProps> = ({
             )}
           </button>
         ))}
+      </section>
+
+      {/* Quick Academia Tools Strip */}
+      <section className="rounded-2xl bg-white dark:bg-[#1a1d21] border border-black/10 dark:border-white/10 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-xs font-semibold uppercase tracking-wider text-neutral-500">
+            Acceso rápido a la Academia
+          </div>
+          <button
+            type="button"
+            onClick={() => onSelectDestination('academia')}
+            className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+          >
+            Ver todo <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          {[
+            { id: 'openings' as const, label: 'Aperturas', Icon: BookOpen },
+            { id: 'endgames' as const, label: 'Finales', Icon: Target },
+            { id: 'coordinates' as const, label: 'Coordenadas', Icon: Crosshair },
+            { id: 'clock' as const, label: 'Reloj físico', Icon: Clock },
+            { id: 'achievements' as const, label: 'Logros', Icon: Trophy },
+          ].map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() =>
+                onOpenAcademiaSection
+                  ? onOpenAcademiaSection(id)
+                  : onSelectDestination('academia')
+              }
+              className="flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] hover:bg-emerald-700/10 hover:text-emerald-800 dark:hover:text-emerald-300 border border-black/6 dark:border-white/8 text-xs font-semibold text-neutral-700 dark:text-neutral-200 transition-colors"
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{label}</span>
+            </button>
+          ))}
+        </div>
       </section>
 
       {/* Secondary Actions & Local Summary */}

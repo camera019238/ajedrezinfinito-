@@ -10,11 +10,16 @@ import type { Color, GameState, PieceType } from '../../src/chess/types.ts';
 import {
   COMMENTARY_MODEL,
   CommentaryError,
+  analyzeAinfWithGemini,
+  buildAinfCacheKey,
   buildCommentaryCacheKey,
+  buildRatingCacheKey,
   generateBatchChessCommentary,
   generateChessCommentary,
+  generateGameEloRating,
   type BatchMoveCommentaryInput,
   type ChessCommentaryRequest,
+  type GameEloRatingRequest,
 } from '../../server/geminiCommentary.ts';
 
 // Cloudflare Pages Functions Environment Interface
@@ -510,6 +515,134 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         }
         return jsonResponse(
           { error: err instanceof Error ? err.message : 'No se pudieron generar los comentarios.' },
+          500,
+          origin,
+        );
+      }
+    }
+
+    // 1e. POST /api/analyze/rating (Gemini-only Elo rating cached in CHESS_KV)
+    if (path === 'analyze/rating' && request.method === 'POST') {
+      try {
+        const body = (await request.json().catch(() => ({}))) as Partial<GameEloRatingRequest> & {
+          force?: boolean;
+        };
+        const ratingReq: GameEloRatingRequest = {
+          whiteAccuracy: Number(body.whiteAccuracy) || 0,
+          blackAccuracy: Number(body.blackAccuracy) || 0,
+          whiteAcpl: Number(body.whiteAcpl) || 0,
+          blackAcpl: Number(body.blackAcpl) || 0,
+          whiteMaxLoss: Number(body.whiteMaxLoss) || 0,
+          blackMaxLoss: Number(body.blackMaxLoss) || 0,
+          totalMoves: Math.max(1, Number(body.totalMoves) || 1),
+          openingName: typeof body.openingName === 'string' ? body.openingName : null,
+          counts: body.counts && typeof body.counts === 'object' ? body.counts : undefined,
+          movesSample: typeof body.movesSample === 'string' ? body.movesSample : undefined,
+        };
+
+        const cacheKey = await buildRatingCacheKey(ratingReq);
+        if (!body.force) {
+          const cached = await kvGet<{ rating: unknown; model?: string }>(env, cacheKey);
+          if (cached?.rating) {
+            return jsonResponse(
+              {
+                ok: true,
+                rating: cached.rating,
+                model: cached.model || COMMENTARY_MODEL,
+                source: 'gemini-api',
+                cached: true,
+                storage: 'kv',
+              },
+              200,
+              origin,
+            );
+          }
+        }
+
+        const result = await generateGameEloRating(env.GEMINI_API_KEY, ratingReq);
+        await kvPut(
+          env,
+          cacheKey,
+          { rating: result.rating, model: result.model, savedAt: Date.now() },
+          30 * 24 * 3600,
+        );
+        return jsonResponse(
+          {
+            ok: true,
+            rating: result.rating,
+            model: result.model,
+            source: result.source,
+            cached: false,
+            storage: 'kv',
+          },
+          200,
+          origin,
+        );
+      } catch (err) {
+        if (err instanceof CommentaryError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status, origin);
+        }
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'No se pudo calcular el Elo con la API.' },
+          500,
+          origin,
+        );
+      }
+    }
+
+    // 1f. POST /api/analyze/ainf (Full .ainf file analysis exclusively via Gemini API cached in CHESS_KV)
+    if (path === 'analyze/ainf' && request.method === 'POST') {
+      try {
+        const body = (await request.json().catch(() => ({}))) as { ainf?: unknown; force?: boolean };
+        const ainfText = typeof body.ainf === 'string' ? body.ainf : '';
+        if (!ainfText.trim()) {
+          return jsonResponse({ error: 'Se requiere el contenido de texto .ainf.' }, 400, origin);
+        }
+
+        const cacheKey = await buildAinfCacheKey(ainfText);
+        if (!body.force) {
+          const cached = await kvGet<{ analysis: unknown; model?: string }>(env, cacheKey);
+          if (cached?.analysis) {
+            return jsonResponse(
+              {
+                ok: true,
+                analysis: cached.analysis,
+                model: cached.model || COMMENTARY_MODEL,
+                source: 'gemini-api',
+                cached: true,
+                storage: 'kv',
+              },
+              200,
+              origin,
+            );
+          }
+        }
+
+        const result = await analyzeAinfWithGemini(env.GEMINI_API_KEY, ainfText);
+        await kvPut(
+          env,
+          cacheKey,
+          { analysis: result.analysis, model: result.model, savedAt: Date.now() },
+          30 * 24 * 3600,
+        );
+        return jsonResponse(
+          {
+            ok: true,
+            analysis: result.analysis,
+            model: result.model,
+            source: result.source,
+            cached: false,
+            storage: 'kv',
+          },
+          200,
+          origin,
+        );
+      } catch (err) {
+        if (err instanceof CommentaryError) {
+          return jsonResponse({ error: err.message, code: err.code }, err.status, origin);
+        }
+        return jsonResponse(
+          { error: err instanceof Error ? err.message : 'No se pudo analizar el archivo .ainf.' },
           500,
           origin,
         );

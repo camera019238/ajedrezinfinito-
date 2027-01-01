@@ -13,6 +13,7 @@ import {
   Download,
   Flag,
   FlipVertical2,
+  GraduationCap,
   History,
   Home,
   Lightbulb,
@@ -30,6 +31,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Swords,
+  Trophy,
   Undo2,
   Users,
   X,
@@ -60,6 +62,7 @@ import {
   parseFen,
   stateToFen,
 } from './chess/engine.ts';
+import { downloadAinf, exportAinf } from './chess/ainf.ts';
 import { BOT_LEVELS } from './chess/presets.ts';
 import { soundEngine } from './chess/sounds.ts';
 import { ClassificationIconSvg, ScrollDocumentSvg, TrophySvg } from './components/SymbolIcons.tsx';
@@ -78,6 +81,7 @@ import type {
   VisualSettings,
 } from './chess/types.ts';
 import { DEFAULT_ADMIN_PERKS, DEFAULT_VISUAL_SETTINGS, PIECE_NAMES_ES } from './chess/types.ts';
+import { AcademiaView, type AcademiaSection } from './components/AcademiaView.tsx';
 import { AdminCheatToolbar } from './components/AdminCheatToolbar.tsx';
 import { AdminDashboardView } from './components/AdminDashboardView.tsx';
 import { ApiCommentaryCard, type ApiCommentaryData } from './components/ApiCommentaryCard.tsx';
@@ -93,6 +97,7 @@ import { MultiplayerView } from './components/MultiplayerView.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { QuizGeneratorView } from './components/QuizGeneratorView.tsx';
+import { VictoryOverlay } from './components/VictoryOverlay.tsx';
 import { VisualCustomizer } from './components/VisualCustomizer.tsx';
 import { LocalAuthProvider, useLocalAuth } from './auth/LocalAuthContext.tsx';
 import { FirebaseAccountButton } from './components/FirebaseAccountButton.tsx';
@@ -100,11 +105,12 @@ import { FirebaseProvider, useFirebase } from './firebase/FirebaseContext.tsx';
 import { TACTICAL_PUZZLES, algebraicToCoord } from './chess/puzzles.ts';
 import { apiUrl, isJsonResponse } from './utils/serverUrl.ts';
 
-type AppTab = 'menu' | 'play' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
+type AppTab = 'menu' | 'play' | 'academia' | 'review' | 'analysis' | 'customize' | 'multiplayer' | 'admin';
 type PlayMode = 'bot' | 'local' | 'analysis';
 type DockTab = 'analysis' | 'moves' | 'bot' | 'puzzles' | 'saved';
 
 const STORAGE_PUZZLES_KEY = 'ajedrez_infinito_puzzles_v1';
+const STORAGE_WIN_STREAK_KEY = 'ajedrez_infinito_win_streak_v1';
 const LOCAL_CLOCK_PRESETS = [
   { id: 'off', label: 'Sin reloj', seconds: 0, inc: 0 },
   { id: '1+0', label: '1+0', seconds: 60, inc: 0 },
@@ -291,6 +297,7 @@ function AppContent() {
   const [playerColor, setPlayerColor] = useState<Color>(() => savedProgress.playerColor ?? 'w');
   const [botLevelId, setBotLevelId] = useState<string>(() => savedProgress.botLevelId ?? 'starter');
   const [flipped, setFlipped] = useState<boolean>(() => Boolean(savedProgress.flipped));
+  const [academiaSection, setAcademiaSection] = useState<AcademiaSection>('openings');
   const [drawMode, setDrawMode] = useState(false);
   const [customArrows, setCustomArrows] = useState<Arrow[]>([]);
   const [botThinking, setBotThinking] = useState(false);
@@ -336,6 +343,16 @@ function AppContent() {
   const [rivalPanicText, setRivalPanicText] = useState<string | null>(null);
   const [showBribeModal, setShowBribeModal] = useState(false);
   const [confettiKey, setConfettiKey] = useState<number | null>(null);
+  const [victoryOverlayDismissed, setVictoryOverlayDismissed] = useState(false);
+  const [winStreak, setWinStreak] = useState<number>(() => {
+    try {
+      const n = Number(localStorage.getItem(STORAGE_WIN_STREAK_KEY) || '0');
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const streakRecordedRef = useRef<string | null>(null);
   const [secretFilter, setSecretFilter] = useState<'none' | 'matrix' | 'disco' | 'retro'>(
     () => savedProgress.secretFilter ?? 'none',
   );
@@ -702,6 +719,17 @@ function AppContent() {
 
       if (
         nextState.status === 'checkmate' ||
+        nextState.status === 'resigned' ||
+        nextState.status === 'timeout'
+      ) {
+        const playerWon =
+          playMode === 'bot' ? nextState.winner === playerColor : nextState.winner !== null;
+        if (playerWon) {
+          soundEngine.play('victoryFanfare', settings.soundPack, settings.soundVolume);
+        } else {
+          soundEngine.play('gameEnd', settings.soundPack, settings.soundVolume);
+        }
+      } else if (
         nextState.status === 'stalemate' ||
         nextState.status.startsWith('draw')
       ) {
@@ -723,6 +751,29 @@ function AppContent() {
 
   const archiveCurrentGame = useCallback(
     (st: GameState, initSt: GameState, trackOutcome = false) => {
+      if (trackOutcome) {
+        const endKey = `${st.history.length}_${st.status}_${st.winner ?? 'd'}`;
+        if (streakRecordedRef.current !== endKey) {
+          streakRecordedRef.current = endKey;
+          const isWin =
+            (st.status === 'checkmate' || st.status === 'resigned' || st.status === 'timeout') &&
+            (playMode === 'bot' ? st.winner === playerColor : st.winner !== null);
+          const isLoss =
+            playMode === 'bot' &&
+            (st.status === 'checkmate' || st.status === 'resigned' || st.status === 'timeout') &&
+            st.winner !== playerColor;
+          setWinStreak((prev) => {
+            const nextVal = isWin ? prev + 1 : isLoss ? 0 : prev;
+            try {
+              localStorage.setItem(STORAGE_WIN_STREAK_KEY, String(nextVal));
+            } catch {
+              // ignore storage errors
+            }
+            return nextVal;
+          });
+          setVictoryOverlayDismissed(false);
+        }
+      }
       if (st.history.length < 2) return;
       const result: '1-0' | '0-1' | '1/2-1/2' | '*' =
         st.status === 'checkmate' || st.status === 'resigned' || st.status === 'timeout'
@@ -1426,6 +1477,8 @@ function AppContent() {
       setCustomArrows([]);
       setHiddenReservePieces({});
       setSummoningPiece(null);
+      setVictoryOverlayDismissed(false);
+      streakRecordedRef.current = null;
       setAnalysisSnap(null);
       setReviewEvals([]);
       setReviewClasses([]);
@@ -1842,7 +1895,11 @@ function AppContent() {
       else if (e.key === 'Home') setViewPly(0);
       else if (e.key === 'End') setViewPly(liveState.history.length);
       else if (e.key.toLowerCase() === 'f') setFlipped((f) => !f);
-      else if (e.key === ' ' && activeTab !== 'review') {
+      else if (e.key.toLowerCase() === 'h' && canUseLiveAnalysis) {
+        handleQuickHint();
+      } else if (e.key.toLowerCase() === 'z' && (activeTab === 'play' || activeTab === 'analysis')) {
+        setMobileFocusMode((m) => !m);
+      } else if (e.key === ' ' && activeTab !== 'review') {
         e.preventDefault();
         if (canUseLiveAnalysis) setAnalysisRunning((r) => !r);
         else showToast('El análisis se desbloquea al terminar la partida.');
@@ -1850,7 +1907,7 @@ function AppContent() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeTab, liveState.history.length, canUseLiveAnalysis, showToast]);
+  }, [activeTab, liveState.history.length, canUseLiveAnalysis, showToast, handleQuickHint]);
 
   const handleSavePgn = () => {
     const pgn = exportPgn(liveState);
@@ -1862,6 +1919,16 @@ function AppContent() {
     a.click();
     URL.revokeObjectURL(url);
     showToast('Archivo PGN descargado.');
+  };
+
+  const handleSaveAinf = (ext: 'ainf' | 'txt') => {
+    const content = exportAinf({
+      initialState,
+      liveState,
+      report: reviewReport,
+    });
+    downloadAinf(content, ext, `ajedrez-infinito-${Date.now()}`);
+    showToast(`Archivo .${ext} descargado.`);
   };
 
   const captured = useMemo(() => getCapturedPieces(displayedState), [displayedState]);
@@ -1898,6 +1965,7 @@ function AppContent() {
   const isPlayOrAnalysis = activeTab === 'play' || activeTab === 'analysis';
   const navItems: { id: AppTab; label: string; mobileLabel: string; Icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'play', label: 'Jugar', mobileLabel: 'Jugar', Icon: Swords },
+    { id: 'academia', label: 'Academia', mobileLabel: 'Academia', Icon: GraduationCap },
     { id: 'review', label: 'Revisión', mobileLabel: 'Revisión', Icon: ClipboardCheck },
     { id: 'analysis', label: 'Análisis', mobileLabel: 'Análisis', Icon: Microscope },
     { id: 'customize', label: 'Personalizar', mobileLabel: 'Ajustes', Icon: SlidersHorizontal },
@@ -2021,12 +2089,36 @@ function AppContent() {
             savedGamesCount={savedGames.length}
             canUseLiveAnalysis={canUseLiveAnalysis}
             onSelectDestination={(tab) => switchTab(tab)}
+            onOpenAcademiaSection={(section) => {
+              setAcademiaSection(section);
+              switchTab('academia');
+            }}
             onContinueGame={() => switchTab('play')}
             onNewGame={() => {
               startNewStandardGame(undefined, 'bot');
               setActiveTab('play');
             }}
             onOpenQuiz={() => setShowQuizModal(true)}
+          />
+        )}
+
+        {activeTab === 'academia' && (
+          <AcademiaView
+            settings={settings}
+            winStreak={winStreak}
+            solvedPuzzlesCount={solvedPuzzles.length}
+            savedGamesCount={savedGames.length}
+            initialSection={academiaSection}
+            onPracticePosition={(st, label) => {
+              startNewStandardGame(st, 'bot');
+              setActiveTab('play');
+              showToast(`Practicando: ${label}`);
+            }}
+            onAnalyzePosition={(st, label) => {
+              startNewStandardGame(st, 'analysis');
+              setActiveTab('analysis');
+              showToast(`Analizando: ${label}`);
+            }}
           />
         )}
 
@@ -2284,6 +2376,18 @@ function AppContent() {
                     {autoReplaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
                   </button>
                 )}
+                {isLiveGameFinished &&
+                  victoryOverlayDismissed &&
+                  !(Boolean(adminToken && adminPerks.allowIllegalMoves) && liveState.status === 'checkmate') && (
+                    <button
+                      type="button"
+                      onClick={() => setVictoryOverlayDismissed(false)}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-emerald-600/35 bg-emerald-600/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-600/20 text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Trophy className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Resultado</span>
+                    </button>
+                  )}
               </div>
 
               <div className="flex items-center gap-1">
@@ -2616,6 +2720,20 @@ function AppContent() {
                           >
                             <Download className="w-3 h-3" /> PGN
                           </button>
+                          <button
+                            onClick={() => handleSaveAinf('ainf')}
+                            className="hover:text-emerald-700 dark:hover:text-emerald-400 flex items-center gap-0.5 font-medium"
+                            title="Descargar en formato .ainf para análisis IA"
+                          >
+                            <Download className="w-3 h-3" /> .ainf
+                          </button>
+                          <button
+                            onClick={() => handleSaveAinf('txt')}
+                            className="hover:text-neutral-900 dark:hover:text-white flex items-center gap-0.5"
+                            title="Descargar archivo .ainf como .txt"
+                          >
+                            <Download className="w-3 h-3" /> .txt
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -2645,6 +2763,20 @@ function AppContent() {
                           className="px-2 py-0.5 rounded border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1"
                         >
                           <Download className="w-3 h-3" /> PGN
+                        </button>
+                        <button
+                          onClick={() => handleSaveAinf('ainf')}
+                          className="px-2 py-0.5 rounded border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 flex items-center gap-1"
+                          title="Descargar .ainf detallado para IA"
+                        >
+                          <Download className="w-3 h-3" /> .ainf
+                        </button>
+                        <button
+                          onClick={() => handleSaveAinf('txt')}
+                          className="px-2 py-0.5 rounded border border-black/10 dark:border-white/10 hover:bg-black/5 dark:hover:bg-white/5 flex items-center gap-1"
+                          title="Descargar .ainf como texto .txt"
+                        >
+                          <Download className="w-3 h-3" /> .txt
                         </button>
                         <button
                           onClick={() => {
@@ -3178,6 +3310,42 @@ function AppContent() {
           />
         </div>
       )}
+
+      {/* Victory / Draw / End-of-Game Celebratory Overlay */}
+      {activeTab === 'play' &&
+        isLiveGameFinished &&
+        !victoryOverlayDismissed &&
+        !(Boolean(adminToken && adminPerks.allowIllegalMoves) && liveState.status === 'checkmate') && (
+          <VictoryOverlay
+            status={liveState.status}
+            winner={liveState.winner}
+            viewerColor={playMode === 'bot' ? playerColor : 'both'}
+            movesCount={liveState.history.length}
+            materialAdvantage={(() => {
+              const adv = getCapturedPieces(liveState).advantage;
+              return playMode === 'bot' ? (playerColor === 'w' ? adv : -adv) : adv;
+            })()}
+            winStreak={winStreak}
+            opponentLabel={
+              playMode === 'bot'
+                ? (BOT_LEVELS.find((b) => b.id === botLevelId)?.name ?? 'Bot')
+                : 'Partida local'
+            }
+            soundEnabled={settings.soundEnabled}
+            soundPack={settings.soundPack}
+            soundVolume={settings.soundVolume}
+            pgn={exportPgn(liveState)}
+            onRematch={() => startNewStandardGame(initialState)}
+            onReview={() => {
+              setVictoryOverlayDismissed(true);
+              setActiveTab('review');
+              if (!reviewing && !reviewReport && liveState.history.length > 0) {
+                runFullGameReview(reviewDepth);
+              }
+            }}
+            onClose={() => setVictoryOverlayDismissed(true)}
+          />
+        )}
 
       {/* Quiet Toast Notification */}
       {toast && (
