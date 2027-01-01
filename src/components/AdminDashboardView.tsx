@@ -57,6 +57,7 @@ interface AuthStatus {
   encryptionEnvConfigured: boolean;
   needsFirstRunClaim: boolean;
   claimed: boolean;
+  ipAuthorized?: boolean;
 }
 
 interface AdminOverview {
@@ -126,6 +127,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [confirmInput, setConfirmInput] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [manualLogout, setManualLogout] = useState(false);
+  const ipAutoTriedRef = React.useRef(false);
 
   const [tab, setTab] = useState<'overview' | 'rooms' | 'devtools' | 'audit' | 'private'>('overview');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -158,6 +161,37 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   useEffect(() => {
     fetchAuthStatus();
   }, [fetchAuthStatus]);
+
+  const handleIpLogin = useCallback(async (silent = false) => {
+    if (!silent) {
+      setAuthError(null);
+      setLoading(true);
+    }
+    try {
+      const res = await fetch(apiUrl('/api/admin/ip-login'), { method: 'POST' });
+      if (!isJsonResponse(res)) {
+        if (!silent) setAuthError('No hay servidor activo para validar la IP.');
+        return;
+      }
+      const data = await res.json();
+      if (!res.ok) {
+        if (!silent) setAuthError(data.error || 'IP no autorizada. Inicia sesión con contraseña.');
+      } else if (data.token) {
+        setManualLogout(false);
+        onTokenChange(data.token);
+      }
+    } catch {
+      if (!silent) setAuthError('Sin conexión con el servidor de administración.');
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, [onTokenChange]);
+
+  useEffect(() => {
+    if (token || manualLogout || !authStatus?.ipAuthorized || ipAutoTriedRef.current) return;
+    ipAutoTriedRef.current = true;
+    void handleIpLogin(true);
+  }, [token, manualLogout, authStatus?.ipAuthorized, handleIpLogin]);
 
   const fetchOverview = useCallback(async (tok: string) => {
     try {
@@ -254,6 +288,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   };
 
   const handleLogout = async () => {
+    setManualLogout(true);
     if (token) {
       await fetch(apiUrl('/api/admin/logout'), {
         method: 'POST',
@@ -425,6 +460,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   ? 'Guardar contraseña cifrada y entrar'
                   : 'Desbloquear panel'}
             </button>
+
+            {authStatus?.ipAuthorized && (
+              <button
+                type="button"
+                onClick={() => void handleIpLogin(false)}
+                disabled={loading}
+                className="w-full min-h-[40px] py-2 rounded-lg border border-emerald-700/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-700/10 disabled:opacity-50 text-xs font-medium transition-colors"
+              >
+                Entrar con IP autorizada
+              </button>
+            )}
           </form>
 
           <div className="pt-3 border-t border-black/8 dark:border-white/8 text-[11px] text-neutral-500 space-y-1">

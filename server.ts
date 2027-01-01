@@ -645,7 +645,7 @@ function getSeatPlayerName(room: MultiplayerRoom, playerToken: string, fallback 
 // Express App
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', true);
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '256kb' }));
 
 // Graceful JSON parse error handler
@@ -1463,12 +1463,61 @@ app.post('/api/rooms/:id/rematch', (req, res) => {
 });
 
 // ==================== ADMIN AUTH & PROTECTED ROUTES ====================
-app.get('/api/admin/status', (_req, res) => {
-  res.json(getAuthState());
+const DEFAULT_ADMIN_ALLOWED_IPS = ['85.55.192.35', '194.106.13.232'];
+
+function getAllowedAdminIps(): Set<string> {
+  const raw = (process.env.ADMIN_ALLOWED_IPS || '').trim();
+  const list = raw
+    ? raw.split(',').map((s) => normalizeClientIp(s)).filter(Boolean)
+    : DEFAULT_ADMIN_ALLOWED_IPS;
+  return new Set(list);
+}
+
+function normalizeClientIp(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.toLowerCase().startsWith('::ffff:')) {
+    return trimmed.slice(7);
+  }
+  return trimmed;
+}
+
+function getRequestClientIp(req: express.Request): string {
+  return normalizeClientIp(req.ip || req.socket.remoteAddress || '');
+}
+
+function isAllowedAdminIp(ip: string): boolean {
+  const normalized = normalizeClientIp(ip);
+  if (!normalized) return false;
+  return getAllowedAdminIps().has(normalized);
+}
+
+app.get('/api/admin/status', (req, res) => {
+  const ip = getRequestClientIp(req);
+  res.json({
+    ...getAuthState(),
+    ipAuthorized: isAllowedAdminIp(ip),
+  });
+});
+
+app.post('/api/admin/ip-login', (req, res) => {
+  const ip = getRequestClientIp(req);
+  if (!checkRateLimit(ip || 'unknown', 8, 60_000)) {
+    res.status(429).json({ error: 'Demasiados intentos de acceso. Espera un minuto.' });
+    return;
+  }
+  if (!isAllowedAdminIp(ip)) {
+    logAudit('admin:ip_login_denied', 'Acceso directo por IP rechazado (IP no autorizada).', ip || 'unknown');
+    res.status(403).json({ error: 'IP no autorizada. Inicia sesión con contraseña.' });
+    return;
+  }
+  const sess = createSession(ip);
+  logAudit('admin:ip_login', 'Inicio de sesión automático por IP autorizada.', ip);
+  res.json({ token: sess.token, expiresAt: sess.expiresAt, method: 'ip' });
 });
 
 app.post('/api/admin/claim', (req, res) => {
-  const ip = req.ip || 'unknown';
+  const ip = getRequestClientIp(req) || 'unknown';
   if (!checkRateLimit(ip, 5, 60_000)) {
     res.status(429).json({ error: 'Demasiados intentos. Espera un minuto.' });
     return;
@@ -1492,7 +1541,7 @@ app.post('/api/admin/claim', (req, res) => {
 });
 
 app.post('/api/admin/login', (req, res) => {
-  const ip = req.ip || 'unknown';
+  const ip = getRequestClientIp(req) || 'unknown';
   if (!checkRateLimit(ip, 8, 60_000)) {
     res.status(429).json({ error: 'Demasiados intentos de acceso. Espera un minuto.' });
     return;

@@ -1008,6 +1008,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     // 17. Admin API: /api/admin/*
     const envAdminPassword = (env.ADMIN_PASSWORD || env.CHESS_ADMIN_PASSWORD || '').trim();
+    const rawAllowedIps = String((env as unknown as Record<string, unknown>).ADMIN_ALLOWED_IPS || '').trim();
+    const normalizeIp = (raw: string): string => {
+      const t = raw.trim();
+      return t.toLowerCase().startsWith('::ffff:') ? t.slice(7) : t;
+    };
+    const allowedAdminIps = new Set(
+      rawAllowedIps
+        ? rawAllowedIps.split(',').map(normalizeIp).filter(Boolean)
+        : ['85.55.192.35', '194.106.13.232'],
+    );
+    const cfClientIp = normalizeIp(request.headers.get('cf-connecting-ip') || '');
+    const isIpAuthorized = Boolean(cfClientIp) && allowedAdminIps.has(cfClientIp);
 
     if (path === 'admin/status' && request.method === 'GET') {
       const claimed = await kvGet<{ salt: string; hash: string }>(env, 'admin:claimed_password');
@@ -1017,7 +1029,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         encryptionEnvConfigured: true,
         needsFirstRunClaim: !envConfigured && !claimed,
         claimed: Boolean(claimed),
+        ipAuthorized: isIpAuthorized,
       }, 200, origin);
+    }
+
+    if (path === 'admin/ip-login' && request.method === 'POST') {
+      if (!isIpAuthorized) {
+        return jsonResponse({ error: 'IP no autorizada. Inicia sesión con contraseña.' }, 403, origin);
+      }
+      const token = crypto.randomUUID() + crypto.randomUUID().replace(/-/g, '');
+      const expiresAt = Date.now() + 4 * 60 * 60 * 1000;
+      await kvPut(env, `admin_sess:${token}`, { expiresAt, method: 'ip' }, 4 * 3600);
+      return jsonResponse({ token, expiresAt, method: 'ip' }, 200, origin);
     }
 
     if (path === 'admin/claim' && request.method === 'POST') {
