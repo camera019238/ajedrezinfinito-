@@ -894,6 +894,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       const allowFree = isVerifiedAdmin && Boolean(body.allowFree);
       const keepTurn = isVerifiedAdmin && Boolean(body.keepTurn);
+      if (
+        room.state.status !== 'playing' &&
+        room.state.status !== 'check' &&
+        !(allowFree && room.state.status === 'checkmate')
+      ) {
+        return jsonResponse({ error: 'La partida ya ha terminado.' }, 400, origin);
+      }
       const prevTurn = room.state.turn;
       const result = allowFree
         ? makeMoveForced(room.state, from, to, promo)

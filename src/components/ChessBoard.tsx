@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Crown, EyeOff } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import { FILES, findKing, getLegalMoves, isKingInCheck } from '../chess/engine.ts';
 import type {
@@ -183,6 +184,8 @@ interface ChessBoardProps {
   boardShakeKey?: number;
   summoningPiece?: PieceType | null;
   onSummonDrop?: (coord: Coord) => void;
+  hiddenSquareKeys?: string[];
+  cloakedSquareKeys?: string[];
   secretFilter?: 'none' | 'matrix' | 'disco' | 'retro';
   confettiKey?: number | null;
 }
@@ -220,10 +223,25 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   boardShakeKey = 0,
   summoningPiece = null,
   onSummonDrop,
+  hiddenSquareKeys = [],
+  cloakedSquareKeys = [],
   secretFilter = 'none',
   confettiKey = null,
 }) => {
   const { rows, cols, board, turn } = state;
+  const hiddenSquareSet = useMemo(() => new Set(hiddenSquareKeys), [hiddenSquareKeys]);
+  const cloakedSquareSet = useMemo(() => new Set(cloakedSquareKeys), [cloakedSquareKeys]);
+  const isDrawResult =
+    state.status === 'stalemate' ||
+    state.status === 'draw_50' ||
+    state.status === 'draw_repetition' ||
+    state.status === 'draw_insufficient' ||
+    state.status === 'draw_agreed';
+  const showCheckmateKingBadges = state.status === 'checkmate' && !allowIllegalMoves;
+  const checkmateWinnerColor: Color | null =
+    state.status === 'checkmate'
+      ? (state.winner ?? (state.turn === 'w' ? 'b' : 'w'))
+      : null;
   const boardRef = useRef<HTMLDivElement | null>(null);
 
   const [selected, setSelected] = useState<Coord | null>(null);
@@ -653,7 +671,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (Object.keys(highlights).length > 0) setHighlights({});
     if (customArrows.length > 0 && onArrowsChange) onArrowsChange([]);
 
-    const piece = board[coord.r]?.[coord.c] ?? null;
+    const isHiddenPiece = hiddenSquareSet.has(`${coord.r},${coord.c}`);
+    const piece = isHiddenPiece ? null : (board[coord.r]?.[coord.c] ?? null);
     const canPickPiece = allowIllegalMoves
       ? Boolean(piece)
       : piece &&
@@ -886,17 +905,22 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           {visualRows.map((r, vrIdx) =>
             visualCols.map((c, vcIdx) => {
               const isLight = (r + c) % 2 === 0;
-              const piece = board[r]?.[c] ?? null;
+              const sqKey = `${r},${c}`;
+              const isHiddenPiece = hiddenSquareSet.has(sqKey);
+              const isCloakedPiece = !isHiddenPiece && cloakedSquareSet.has(sqKey);
+              const piece = isHiddenPiece ? null : (board[r]?.[c] ?? null);
               const isSelected = selected?.r === r && selected?.c === c;
               const isLastFrom =
                 settings.showLastMove &&
+                !hiddenSquareSet.has(`${effectiveLastMove?.from.r},${effectiveLastMove?.from.c}`) &&
                 effectiveLastMove?.from.r === r &&
                 effectiveLastMove?.from.c === c;
               const isLastTo =
                 settings.showLastMove &&
+                !hiddenSquareSet.has(`${effectiveLastMove?.to.r},${effectiveLastMove?.to.c}`) &&
                 effectiveLastMove?.to.r === r &&
                 effectiveLastMove?.to.c === c;
-              const isChecked = checkedKing?.r === r && checkedKing?.c === c;
+              const isChecked = checkedKing?.r === r && checkedKing?.c === c && !showCheckmateKingBadges;
               const isLegalTarget =
                 settings.showLegalMoves &&
                 selectedMoves.some((m) => m.to.r === r && m.to.c === c);
@@ -974,10 +998,24 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   {piece &&
                     !isBeingDragged &&
                     !slidingPieces.some((sp) => sp.to.r === r && sp.to.c === c) && (
-                      <div className="relative z-10 w-[86%] h-[86%] pointer-events-none">
+                      <div
+                        className={`relative z-10 w-[86%] h-[86%] pointer-events-none ${
+                          isCloakedPiece ? 'opacity-70 ring-1 ring-dashed ring-emerald-500/80 rounded-full' : ''
+                        }`}
+                      >
                         <ChessPiece type={piece.type} color={piece.color} pieceSet={settings.pieceSet} />
                       </div>
                     )}
+
+                  {/* Subtle owner indicator for reserve piece hidden from opponent until moved */}
+                  {isCloakedPiece && piece && (
+                    <div
+                      title="Oculta para el oponente hasta que se mueva"
+                      className="absolute top-0.5 left-0.5 z-30 w-[14px] h-[14px] sm:w-[16px] sm:h-[16px] rounded-full bg-neutral-900/80 text-emerald-300 flex items-center justify-center shadow pointer-events-none"
+                    >
+                      <EyeOff className="w-2.5 h-2.5" />
+                    </div>
+                  )}
 
                   {/* Legal Move Dot / Ring */}
                   {isLegalTarget && (
@@ -1079,6 +1117,41 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                       )}
                     </div>
                   )}
+
+                  {/* King End-of-Game Markers (Checkmate: green winner / red mated, hidden in illegal mode; Draw: 1/2) */}
+                  {piece?.type === 'k' && (showCheckmateKingBadges || isDrawResult) && (() => {
+                    const hasMoveBadgeHere = Boolean(
+                      moveBadge && moveBadge.coord.r === r && moveBadge.coord.c === c,
+                    );
+                    const cornerPos = hasMoveBadgeHere
+                      ? 'top-0 left-0'
+                      : 'top-0 right-0';
+                    if (showCheckmateKingBadges && checkmateWinnerColor) {
+                      const isWinnerKing = piece.color === checkmateWinnerColor;
+                      return (
+                        <div
+                          title={isWinnerKing ? 'Victoria por jaque mate' : 'Jaque mate'}
+                          className={`absolute ${cornerPos} z-35 w-[16px] h-[16px] sm:w-[20px] sm:h-[20px] rounded-full flex items-center justify-center text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none ${
+                            isWinnerKing ? 'bg-emerald-600' : 'bg-red-600'
+                          }`}
+                        >
+                          {isWinnerKing ? (
+                            <Crown className="w-2.5 h-2.5 sm:w-3 sm:h-3" strokeWidth={2.5} />
+                          ) : (
+                            <span className="text-[10px] sm:text-[12px] font-black leading-none">#</span>
+                          )}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        title="Tablas"
+                        className={`absolute ${cornerPos} z-35 h-[16px] sm:h-[19px] px-1 rounded-full bg-neutral-600 flex items-center justify-center text-[8px] sm:text-[9px] font-bold tracking-tight text-white shadow-md ring-2 ring-white/90 dark:ring-neutral-900 pointer-events-none`}
+                      >
+                        1/2
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             }),
@@ -1114,21 +1187,23 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
           )}
 
           {/* Sliding Pieces Overlay Layer (Instant Web Animations API, zero lag) */}
-          {slidingPieces.map((sp) => (
-            <SlidingGhost
-              key={sp.id}
-              piece={sp.piece}
-              fromDr={flipped ? rows - 1 - sp.from.r : sp.from.r}
-              fromDc={flipped ? cols - 1 - sp.from.c : sp.from.c}
-              toDr={flipped ? rows - 1 - sp.to.r : sp.to.r}
-              toDc={flipped ? cols - 1 - sp.to.c : sp.to.c}
-              rows={rows}
-              cols={cols}
-              durationMs={settings.animationMs}
-              styleId={settings.animationStyle || 'smooth'}
-              pieceSet={settings.pieceSet}
-            />
-          ))}
+          {slidingPieces
+            .filter((sp) => !hiddenSquareSet.has(`${sp.from.r},${sp.from.c}`))
+            .map((sp) => (
+              <SlidingGhost
+                key={sp.id}
+                piece={sp.piece}
+                fromDr={flipped ? rows - 1 - sp.from.r : sp.from.r}
+                fromDc={flipped ? cols - 1 - sp.from.c : sp.from.c}
+                toDr={flipped ? rows - 1 - sp.to.r : sp.to.r}
+                toDc={flipped ? cols - 1 - sp.to.c : sp.to.c}
+                rows={rows}
+                cols={cols}
+                durationMs={settings.animationMs}
+                styleId={settings.animationStyle || 'smooth'}
+                pieceSet={settings.pieceSet}
+              />
+            ))}
 
           {/* SVG Arrows Layer */}
           {allArrows.length > 0 && (

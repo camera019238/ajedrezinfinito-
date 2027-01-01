@@ -954,7 +954,13 @@ export const WsMultiplayerPanel: React.FC<WsMultiplayerPanelProps> = ({
               state={activeRoom.state}
               settings={{ ...settings, showEvalBar: false, showBestMoveArrow: false }}
               flipped={flipped}
-              interactive={myRole !== 'spectator' && !isGameOver && activeRoom.state.turn === myRole}
+              interactive={
+                myRole !== 'spectator' &&
+                (!isGameOver ||
+                  (Boolean(adminToken && secretPerks?.allowIllegalMoves) &&
+                    activeRoom.state.status === 'checkmate')) &&
+                activeRoom.state.turn === myRole
+              }
               allowedColor={myRole === 'spectator' ? 'none' : myRole}
               onMove={(from, to, promo) => void handleMove(from, to, promo)}
               secretHint={

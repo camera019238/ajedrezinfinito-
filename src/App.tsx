@@ -332,6 +332,7 @@ function AppContent() {
   const [nuclearBlast, setNuclearBlast] = useState<{ at: Coord; key: number } | null>(null);
   const [boardShakeKey, setBoardShakeKey] = useState<number>(0);
   const [summoningPiece, setSummoningPiece] = useState<PieceType | null>(null);
+  const [hiddenReservePieces, setHiddenReservePieces] = useState<Record<string, Color>>({});
   const [rivalPanicText, setRivalPanicText] = useState<string | null>(null);
   const [showBribeModal, setShowBribeModal] = useState(false);
   const [confettiKey, setConfettiKey] = useState<number | null>(null);
@@ -931,6 +932,15 @@ function AppContent() {
       setViewPly(nextGameState.history.length);
       setCustomArrows([]);
       setAnalysisSnap(null);
+      setHiddenReservePieces((prev) => {
+        const fromKey = `${from.r},${from.c}`;
+        const toKey = `${to.r},${to.c}`;
+        if (!prev[fromKey] && !prev[toKey]) return prev;
+        const next = { ...prev };
+        delete next[fromKey];
+        delete next[toKey];
+        return next;
+      });
 
       triggerMoveSound(
         nextGameState,
@@ -1013,15 +1023,20 @@ function AppContent() {
       showToast('Esa casilla está ocupada.');
       return;
     }
+    const ownerColor: Color = playMode === 'local' ? liveState.turn : playerColor;
     const nextState = cloneGameState(liveState);
     nextState.board[coord.r][coord.c] = {
       type: summoningPiece,
-      color: playerColor,
+      color: ownerColor,
     };
     setLiveState(nextState);
+    setHiddenReservePieces((prev) => ({
+      ...prev,
+      [`${coord.r},${coord.c}`]: ownerColor,
+    }));
     soundEngine.playMeme('bonk', 0.8);
     showToast(
-      `¡${PIECE_NAMES_ES[summoningPiece]} paracaidista desplegado en ${coordToAlgebraic(coord, nextState.rows)}!`,
+      `¡${PIECE_NAMES_ES[summoningPiece]} de reserva oculto en ${coordToAlgebraic(coord, nextState.rows)} hasta que se mueva!`,
     );
     setSummoningPiece(null);
   };
@@ -1160,7 +1175,25 @@ function AppContent() {
     const timer = setTimeout(() => {
       try {
         const botEngine = new AnalysisEngine();
-        const pick = botEngine.pickBotMove(liveState, bot.depth, bot.randomness, {
+        let stateForBot = liveState;
+        const hiddenEntries = Object.entries(hiddenReservePieces);
+        if (hiddenEntries.length > 0) {
+          const masked = cloneGameState(liveState);
+          let changed = false;
+          for (const [key, owner] of hiddenEntries) {
+            if (owner === playerColor) {
+              const [rs, cs] = key.split(',');
+              const r = Number(rs);
+              const c = Number(cs);
+              if (masked.board[r]?.[c]) {
+                masked.board[r][c] = null;
+                changed = true;
+              }
+            }
+          }
+          if (changed) stateForBot = masked;
+        }
+        const pick = botEngine.pickBotMove(stateForBot, bot.depth, bot.randomness, {
           blunderChance: bot.blunderChance,
           multiPv: bot.multiPv,
           useQuiescence: bot.useQuiescence,
@@ -1208,6 +1241,7 @@ function AppContent() {
     triggerMoveSound,
     archiveCurrentGame,
     initialState,
+    hiddenReservePieces,
   ]);
 
   // Infinite Depth-Iterative Analysis Loop via server API (with seamless local offline fallback)
@@ -1390,6 +1424,8 @@ function AppContent() {
       setLiveState(next);
       setViewPly(0);
       setCustomArrows([]);
+      setHiddenReservePieces({});
+      setSummoningPiece(null);
       setAnalysisSnap(null);
       setReviewEvals([]);
       setReviewClasses([]);
@@ -2124,7 +2160,11 @@ function AppContent() {
                   showBestMoveArrow: canUseLiveAnalysis && settings.showBestMoveArrow,
                 }}
                 flipped={flipped}
-                interactive={displayedState.status === 'playing' || displayedState.status === 'check'}
+                interactive={
+                  displayedState.status === 'playing' ||
+                  displayedState.status === 'check' ||
+                  Boolean(adminToken && adminPerks.allowIllegalMoves && displayedState.status === 'checkmate')
+                }
                 allowedColor={
                   playMode === 'bot'
                     ? viewPly < liveState.history.length
@@ -2167,6 +2207,20 @@ function AppContent() {
                 boardShakeKey={boardShakeKey}
                 summoningPiece={summoningPiece}
                 onSummonDrop={handleSummonDrop}
+                hiddenSquareKeys={
+                  playMode === 'local'
+                    ? Object.entries(hiddenReservePieces)
+                        .filter(([, owner]) => owner !== displayedState.turn)
+                        .map(([key]) => key)
+                    : []
+                }
+                cloakedSquareKeys={
+                  playMode === 'local'
+                    ? Object.entries(hiddenReservePieces)
+                        .filter(([, owner]) => owner === displayedState.turn)
+                        .map(([key]) => key)
+                    : Object.keys(hiddenReservePieces)
+                }
                 secretFilter={
                   adminToken && adminPerks.discoMode && secretFilter === 'none'
                     ? 'disco'

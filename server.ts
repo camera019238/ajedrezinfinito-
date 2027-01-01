@@ -1051,7 +1051,11 @@ function makeMoveAction(
   if (!room) return { error: 'Sala no encontrada.', status: 404 };
   updateRoomClock(room);
 
-  if (room.state.status !== 'playing' && room.state.status !== 'check') {
+  if (
+    room.state.status !== 'playing' &&
+    room.state.status !== 'check' &&
+    !(allowFree && room.state.status === 'checkmate')
+  ) {
     return { error: 'La partida ya ha terminado.', status: 400 };
   }
 
